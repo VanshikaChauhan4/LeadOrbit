@@ -1,0 +1,1410 @@
+from datetime import timedelta
+import csv
+import io
+import json
+import uuid
+from unittest.mock import patch
+
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connection
+from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
+from rest_framework import status
+from rest_framework.test import APITestCase
+
+from leads.csv_mapping import suggest_fields
+from leads.models import BlockedDomain, Lead, Tag, LeadTag, LeadImportJob
+from leads.tasks import import_leads_from_csv
+from tenants.models import Organization
+from users.models import User
+
+
+# ── Helpers ────────────────────────────────────────────────────────────────────
+
+def _make_user(org, email='user@example.com', password='StrongPass123!'):
+    return User.objects.create_user(
+        email=email,
+        password=password,
+        organization=org,
+        role=User.ROLE_ADMIN,
+    )
+
+
+def _make_lead(org, email, **kwargs):
+    return Lead.objects.create(organization=org, email=email, **kwargs)
+
+
+def _make_tag(org, name, color='#6366f1'):
+    return Tag.objects.create(organization=org, name=name, color=color)
+
+
+# ── Existing tests (preserved) ─────────────────────────────────────────────────
+
+class LeadImportTests(APITestCase):
+    def setUp(self):
+        self.organization = Organization.objects.create(name='Import Org')
+
+    def test_import_handles_bom_spaces_and_semicolon_delimiter(self):
+        csv_data = (
+            "\ufeffEmail Address;First Name;Last Name;Company Name;LinkedIn Url;Phone Number\n"
+            "alice@example.com;Alice;Smith;Acme;https://linkedin.com/in/alice;+123456789\n"
+        )
+
+        import_leads_from_csv(csv_data, str(self.organization.id))
+
+        lead = Lead.objects.get(organization=self.organization, email='alice@example.com')
+        self.assertEqual(lead.first_name, 'Alice')
+        self.assertEqual(lead.last_name, 'Smith')
+        self.assertEqual(lead.company, 'Acme')
+        self.assertEqual(lead.linkedin_url, 'https://linkedin.com/in/alice')
+        self.assertEqual(lead.phone, '+123456789')
+
+    def test_import_stores_non_standard_headers_as_custom_variables(self):
+        csv_data = (
+            "email,first_name,Industry,Meeting Time,Lead Source\n"
+            "bob@example.com,Bob,SaaS,10:30 AM,Referral\n"
+        )
+
+        import_leads_from_csv(csv_data, str(self.organization.id))
+
+        lead = Lead.objects.get(organization=self.organization, email='bob@example.com')
+        self.assertEqual(
+            lead.custom_variables,
+            {
+                'industry': 'SaaS',
+                'meeting_time': '10:30 AM',
+                'lead_source': 'Referral',
+            },
+        )
+
+    def test_import_records_validation_errors_in_history_job(self):
+        job = LeadImportJob.objects.create(
+            organization=self.organization,
+            filename='audited-import.csv',
+        )
+        csv_data = (
+            "email,first_name,Industry\n"
+            "valid@example.com,Valid,SaaS\n"
+            "invalid-email,Bad,Ops\n"
+            ",Missing,Ops\n"
+        )
+
+        import_leads_from_csv(csv_data, str(self.organization.id), str(job.id))
+
+        job.refresh_from_db()
+        self.assertEqual(job.total_rows, 3)
+        self.assertEqual(job.imported_count, 1)
+        self.assertEqual(job.failed_count, 2)
+        self.assertEqual(len(job.error_log), 2)
+        self.assertTrue(Lead.objects.filter(organization=self.organization, email='valid@example.com').exists())
+        self.assertEqual(job.error_log[0]['error'], 'Invalid email format')
+        self.assertEqual(job.error_log[1]['error'], 'Missing email address')
+
+    def test_import_placeholder_phone_is_not_saved_as_plus(self):
+        csv_data = (
+            "email,first_name,phone\n"
+            "na@example.com,NoPhone,N/A\n"
+            "dashes@example.com,Dashes,---\n"
+            "unknown@example.com,Unknown,unknown\n"
+        )
+        import_leads_from_csv(csv_data, str(self.organization.id))
+        for email in ('na@example.com', 'dashes@example.com', 'unknown@example.com'):
+            lead = Lead.objects.get(organization=self.organization, email=email)
+            self.assertIsNone(lead.phone)
+
+    def test_import_ten_digit_phone_gets_india_prefix(self):
+        csv_data = (
+            "email,first_name,phone\n"
+            "ten@example.com,Ten,9876543210\n"
+        )
+        import_leads_from_csv(csv_data, str(self.organization.id))
+        lead = Lead.objects.get(organization=self.organization, email='ten@example.com')
+        self.assertEqual(lead.phone, '+919876543210')
+
+    def test_import_international_phone_is_normalized(self):
+        csv_data = (
+            "email,first_name,phone\n"
+            "intl@example.com,Intl,+1 (555) 123-4567\n"
+        )
+        import_leads_from_csv(csv_data, str(self.organization.id))
+        lead = Lead.objects.get(organization=self.organization, email='intl@example.com')
+        self.assertEqual(lead.phone, '+15551234567')
+
+
+class LeadCsvMappingTests(APITestCase):
+    preview_url = '/api/v1/leads/preview_csv/'
+    import_url = '/api/v1/leads/import_csv/'
+
+    def setUp(self):
+        self.organization = Organization.objects.create(name='Mapping Org')
+        self.user = _make_user(self.organization)
+        self.client.force_authenticate(self.user)
+
+    @staticmethod
+    def upload(contents):
+        return SimpleUploadedFile('contacts.csv', contents, content_type='text/csv')
+
+    def test_suggestions_are_conservative_and_one_to_one(self):
+        headers = ['E-mail', 'Frist Name', 'Surname', 'Telephone', 'Industry', '']
+        self.assertEqual(suggest_fields(headers), ['email', 'first_name', 'last_name', 'phone', None, None])
+        self.assertEqual(suggest_fields(['Mail Address', 'Email Address']), [None, None])
+        self.assertEqual(suggest_fields(['Work Emaill', 'Email']), [None, 'email'])
+
+    def test_preview_then_import_uses_user_override_and_preserves_custom_fields(self):
+        contents = (
+            '\ufeff"Mail Address";Name;Name;Industry\n'
+            'mapped@example.com;Lee;Chen;Education\n'
+        ).encode('utf-8')
+        preview = self.client.post(self.preview_url, {'file': self.upload(contents)}, format='multipart')
+        self.assertEqual(preview.status_code, status.HTTP_200_OK)
+        self.assertEqual(preview.data['headers'], ['Mail Address', 'Name', 'Name', 'Industry'])
+        self.assertEqual(preview.data['suggestions'], ['email', None, None, None])
+        self.assertFalse(Lead.objects.exists())
+        self.assertFalse(LeadImportJob.objects.exists())
+
+        mapping = {'headers': preview.data['headers'], 'fields': ['email', 'first_name', 'last_name', None]}
+        result = self.client.post(
+            self.import_url, {'file': self.upload(contents), 'mapping': json.dumps(mapping)}, format='multipart',
+        )
+        self.assertEqual(result.status_code, status.HTTP_202_ACCEPTED)
+        lead = Lead.objects.get(organization=self.organization, email='mapped@example.com')
+        self.assertEqual((lead.first_name, lead.last_name), ('Lee', 'Chen'))
+        self.assertEqual(lead.custom_variables, {'industry': 'Education'})
+        self.assertEqual(LeadImportJob.objects.get(id=result.data['job_id']).imported_count, 1)
+
+    def test_invalid_mapping_does_not_enqueue_an_import(self):
+        headers = ['Primary', 'Secondary']
+        cases = [
+            {'headers': headers[::-1], 'fields': ['email', None]},
+            {'headers': headers, 'fields': ['email', 'email']},
+            {'headers': headers, 'fields': ['email', 'organization']},
+            {'headers': headers, 'fields': ['first_name', None]},
+            {'headers': headers, 'fields': ['email']},
+        ]
+        with patch('leads.tasks.import_leads_from_csv.delay') as enqueue:
+            for mapping in cases:
+                with self.subTest(mapping=mapping):
+                    result = self.client.post(self.import_url, {
+                        'file': self.upload(b'Primary,Secondary\nfirst@example.com,Sam\n'),
+                        'mapping': json.dumps(mapping),
+                    }, format='multipart')
+                    self.assertEqual(result.status_code, status.HTTP_400_BAD_REQUEST)
+            enqueue.assert_not_called()
+        self.assertFalse(LeadImportJob.objects.exists())
+
+    def test_non_dict_mapping_is_rejected_without_enqueueing(self):
+        with patch('leads.tasks.import_leads_from_csv.delay') as enqueue:
+            for mapping in ([], 'ping', 42, None):
+                with self.subTest(mapping=mapping):
+                    result = self.client.post(self.import_url, {
+                        'file': self.upload(b'Email,Name\nfirst@example.com,Sam\n'),
+                        'mapping': json.dumps(mapping),
+                    }, format='multipart')
+                    self.assertEqual(result.status_code, status.HTTP_400_BAD_REQUEST)
+                    self.assertIn('mapping', result.data['error'].lower())
+            enqueue.assert_not_called()
+        self.assertFalse(LeadImportJob.objects.exists())
+
+    def test_header_only_and_empty_csv_are_rejected_without_enqueueing(self):
+        cases = [
+            b'Email,Name\n',
+            b'Email,Name',
+            b'Email,Name\n\n, \n',
+            b'',
+            b'\n\n',
+        ]
+        with patch('leads.tasks.import_leads_from_csv.delay') as enqueue:
+            for contents in cases:
+                with self.subTest(contents=contents):
+                    result = self.client.post(
+                        self.import_url, {'file': self.upload(contents)}, format='multipart',
+                    )
+                    self.assertEqual(result.status_code, status.HTTP_400_BAD_REQUEST)
+            enqueue.assert_not_called()
+        self.assertFalse(LeadImportJob.objects.exists())
+
+    def test_header_only_csv_with_mapping_is_rejected(self):
+        mapping = {'headers': ['Email', 'Name'], 'fields': ['email', 'first_name']}
+        with patch('leads.tasks.import_leads_from_csv.delay') as enqueue:
+            result = self.client.post(self.import_url, {
+                'file': self.upload(b'Email,Name\n'),
+                'mapping': json.dumps(mapping),
+            }, format='multipart')
+            self.assertEqual(result.status_code, status.HTTP_400_BAD_REQUEST)
+            enqueue.assert_not_called()
+        self.assertFalse(LeadImportJob.objects.exists())
+
+    def test_preview_requires_same_role_as_import(self):
+        self.user.role = User.ROLE_MEMBER
+        self.user.save(update_fields=['role'])
+        for url in (self.preview_url, self.import_url):
+            with self.subTest(url=url):
+                result = self.client.post(url, {'file': self.upload(b'Email\n')}, format='multipart')
+                self.assertEqual(result.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_preview_reuses_upload_limit(self):
+        with patch('leads.views.MAX_CSV_IMPORT_BYTES', 5):
+            result = self.client.post(self.preview_url, {'file': self.upload(b'Email,Company\n')}, format='multipart')
+        self.assertEqual(result.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(LeadImportJob.objects.exists())
+
+
+class BlockedDomainPermissionTests(APITestCase):
+    list_url = '/api/v1/blocked-domains/'
+
+    def setUp(self):
+        self.organization = Organization.objects.create(name='Blocked Domain Org')
+        self.admin = _make_user(self.organization, email='admin@example.com')
+        self.manager = User.objects.create_user(
+            email='manager@example.com', password='testpass123',
+            organization=self.organization, role=User.ROLE_MANAGER,
+        )
+        self.member = User.objects.create_user(
+            email='member@example.com', password='testpass123',
+            organization=self.organization, role=User.ROLE_MEMBER,
+        )
+        self.blocked = BlockedDomain.objects.create(
+            organization=self.organization, domain='spam.example.com',
+        )
+        self.detail_url = f'{self.list_url}{self.blocked.id}/'
+
+    def test_member_can_list_and_retrieve_blocked_domains(self):
+        self.client.force_authenticate(self.member)
+        self.assertEqual(self.client.get(self.list_url).status_code, status.HTTP_200_OK)
+        self.assertEqual(self.client.get(self.detail_url).status_code, status.HTTP_200_OK)
+
+    def test_member_cannot_write_blocked_domains(self):
+        self.client.force_authenticate(self.member)
+        created = self.client.post(
+            self.list_url, {'domain': 'evil.example.com'}, format='json',
+        )
+        self.assertEqual(created.status_code, status.HTTP_403_FORBIDDEN)
+        patched = self.client.patch(
+            self.detail_url, {'domain': 'changed.example.com'}, format='json',
+        )
+        self.assertEqual(patched.status_code, status.HTTP_403_FORBIDDEN)
+        deleted = self.client.delete(self.detail_url)
+        self.assertEqual(deleted.status_code, status.HTTP_403_FORBIDDEN)
+        self.blocked.refresh_from_db()
+        self.assertEqual(self.blocked.domain, 'spam.example.com')
+        self.assertFalse(
+            BlockedDomain.objects.filter(domain='evil.example.com').exists()
+        )
+
+    def test_manager_and_admin_can_write_blocked_domains(self):
+        for user, domain in ((self.manager, 'manager.example.com'),
+                             (self.admin, 'admin.example.com')):
+            with self.subTest(role=user.role):
+                self.client.force_authenticate(user)
+                created = self.client.post(
+                    self.list_url, {'domain': domain}, format='json',
+                )
+                self.assertEqual(created.status_code, status.HTTP_201_CREATED)
+                detail = f"{self.list_url}{created.data['id']}/"
+                patched = self.client.patch(
+                    detail, {'domain': 'renamed-' + domain}, format='json',
+                )
+                self.assertEqual(patched.status_code, status.HTTP_200_OK)
+                self.assertEqual(
+                    self.client.delete(detail).status_code,
+                    status.HTTP_204_NO_CONTENT,
+                )
+
+
+    def test_duplicate_blocked_domain_returns_field_error(self):
+        self.client.force_authenticate(self.admin)
+        for domain in ('spam.example.com', ' SPAM.Example.COM ', 'https://spam.example.com/path'):
+            with self.subTest(domain=domain):
+                response = self.client.post(self.list_url, {'domain': domain}, format='json')
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('domain', response.data)
+                self.assertEqual(BlockedDomain.objects.filter(organization=self.organization).count(), 1)
+
+    def test_legacy_mixed_case_duplicate_returns_400(self):
+        BlockedDomain.objects.filter(pk=self.blocked.pk).update(domain='SPAM.Example.COM')
+        self.client.force_authenticate(self.admin)
+        response = self.client.post(self.list_url, {'domain': 'spam.example.com'}, format='json')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('domain', response.data)
+
+    def test_other_organization_can_block_same_domain(self):
+        other = Organization.objects.create(name='Other Blocked Domain Org')
+        admin = _make_user(other, email='other-block-admin@example.com')
+        self.client.force_authenticate(admin)
+        response = self.client.post(self.list_url, {'domain': ' SPAM.Example.COM '}, format='json')
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(BlockedDomain.objects.filter(organization=other, domain='spam.example.com').exists())
+
+    def test_update_excludes_current_domain_but_rejects_other_duplicate(self):
+        self.client.force_authenticate(self.admin)
+        response = self.client.patch(self.detail_url, {'domain': 'SPAM.Example.COM'}, format='json')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        BlockedDomain.objects.create(organization=self.organization, domain='other.example.com')
+        response = self.client.patch(self.detail_url, {'domain': 'OTHER.EXAMPLE.COM'}, format='json')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('domain', response.data)
+        self.blocked.refresh_from_db()
+        self.assertEqual(self.blocked.domain, 'spam.example.com')
+
+
+class LeadIsolationAPITests(APITestCase):
+    def setUp(self):
+        self.org_a = Organization.objects.create(name='Org A')
+        self.org_b = Organization.objects.create(name='Org B')
+        self.user_a = User.objects.create_user(
+            email='orga@example.com',
+            password='StrongPass123!',
+            organization=self.org_a,
+            role=User.ROLE_ADMIN,
+        )
+        self.user_b = User.objects.create_user(
+            email='orgb@example.com',
+            password='StrongPass123!',
+            organization=self.org_b,
+            role=User.ROLE_ADMIN,
+        )
+        self.member_a = User.objects.create_user(
+            email='member-a@example.com',
+            password='StrongPass123!',
+            organization=self.org_a,
+            role=User.ROLE_MEMBER,
+        )
+        self.manager_a = User.objects.create_user(
+            email='manager-a@example.com',
+            password='StrongPass123!',
+            organization=self.org_a,
+            role=User.ROLE_MANAGER,
+        )
+
+        self.lead_a = Lead.objects.create(
+            organization=self.org_a,
+            email='a-lead@example.com',
+            first_name='Lead',
+            last_name='A',
+        )
+        self.lead_b = Lead.objects.create(
+            organization=self.org_b,
+            email='b-lead@example.com',
+            first_name='Lead',
+            last_name='B',
+        )
+
+    def test_list_leads_returns_only_current_users_organization(self):
+        self.client.force_authenticate(self.user_a)
+        response = self.client.get('/api/v1/leads/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        emails = {item['email'] for item in response.data}
+        self.assertIn(self.lead_a.email, emails)
+        self.assertNotIn(self.lead_b.email, emails)
+
+    def test_create_lead_attaches_to_current_users_organization(self):
+        self.client.force_authenticate(self.user_b)
+        response = self.client.post(
+            '/api/v1/leads/',
+            {
+                'email': 'new-orgb-lead@example.com',
+                'first_name': 'New',
+                'last_name': 'Lead',
+                'company': 'OrgB Co',
+            },
+            format='json',
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        created = Lead.objects.get(email='new-orgb-lead@example.com')
+        self.assertEqual(created.organization_id, self.org_b.id)
+
+    def test_delete_all_removes_only_current_users_organization_leads(self):
+        self.client.force_authenticate(self.user_a)
+        response = self.client.delete('/api/v1/leads/delete-all/')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertFalse(Lead.objects.filter(id=self.lead_a.id).exists())
+        self.assertTrue(Lead.objects.filter(id=self.lead_b.id).exists())
+
+    def test_member_can_list_but_cannot_create_leads(self):
+        self.client.force_authenticate(self.member_a)
+
+        list_response = self.client.get('/api/v1/leads/')
+        create_response = self.client.post(
+            '/api/v1/leads/',
+            {'email': 'blocked-member-create@example.com'},
+            format='json',
+        )
+
+        self.assertEqual(list_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(create_response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertFalse(Lead.objects.filter(email='blocked-member-create@example.com').exists())
+
+    def test_member_cannot_delete_all_leads(self):
+        self.client.force_authenticate(self.member_a)
+
+        response = self.client.delete('/api/v1/leads/delete-all/')
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertTrue(Lead.objects.filter(id=self.lead_a.id).exists())
+
+    def test_manager_can_create_and_delete_organization_leads(self):
+        self.client.force_authenticate(self.manager_a)
+
+        create_response = self.client.post(
+            '/api/v1/leads/',
+            {'email': 'manager-created@example.com'},
+            format='json',
+        )
+        delete_response = self.client.delete('/api/v1/leads/delete-all/')
+
+        self.assertEqual(create_response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(delete_response.status_code, status.HTTP_200_OK)
+        self.assertFalse(Lead.objects.filter(organization=self.org_a).exists())
+        self.assertTrue(Lead.objects.filter(id=self.lead_b.id).exists())
+
+    def test_blocked_domain_create_normalizes_domain_for_current_organization(self):
+        self.client.force_authenticate(self.user_a)
+
+        response = self.client.post(
+            '/api/v1/blocked-domains/',
+            {'domain': 'HTTPS://Competitor.COM/path'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        blocked_domain = BlockedDomain.objects.get(organization=self.org_a)
+        self.assertEqual(blocked_domain.domain, 'competitor.com')
+
+    def test_blocked_domain_list_is_scoped_to_current_organization(self):
+        BlockedDomain.objects.create(organization=self.org_a, domain='orga.test')
+        BlockedDomain.objects.create(organization=self.org_b, domain='orgb.test')
+        self.client.force_authenticate(self.user_a)
+
+        response = self.client.get('/api/v1/blocked-domains/')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        domains = {item['domain'] for item in response.data}
+        self.assertEqual(domains, {'orga.test'})
+
+    def test_import_history_endpoint_is_scoped_and_paginated(self):
+        LeadImportJob.objects.create(
+            organization=self.org_a,
+            filename='orga.csv',
+            total_rows=2,
+            imported_count=1,
+            failed_count=1,
+            error_log=[{'row': 3, 'email': 'bad@example.com', 'error': 'Invalid email format'}],
+        )
+        LeadImportJob.objects.create(
+            organization=self.org_b,
+            filename='orgb.csv',
+            total_rows=1,
+            imported_count=1,
+            failed_count=0,
+            error_log=[],
+        )
+
+        self.client.force_authenticate(self.user_a)
+        response = self.client.get('/api/v1/lead-import-jobs/')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('results', response.data)
+        self.assertEqual(response.data['count'], 1)
+        self.assertEqual(response.data['results'][0]['filename'], 'orga.csv')
+
+
+# ── New tests for Issue #244 ───────────────────────────────────────────────────
+
+class TagColorTests(APITestCase):
+    """Tags should persist a custom hex color and expose it via the API."""
+
+    def setUp(self):
+        self.org = Organization.objects.create(name='Color Org')
+        self.user = _make_user(self.org)
+
+    def test_create_tag_with_default_color(self):
+        self.client.force_authenticate(self.user)
+        resp = self.client.post('/api/v1/tags/', {'name': 'VIP'}, format='json')
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(resp.data['color'], '#6366f1')
+
+    def test_create_tag_with_custom_color(self):
+        self.client.force_authenticate(self.user)
+        resp = self.client.post(
+            '/api/v1/tags/', {'name': 'Hot Lead', 'color': '#ef4444'}, format='json'
+        )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(resp.data['color'], '#ef4444')
+
+    def test_update_tag_color(self):
+        tag = _make_tag(self.org, 'Old Color', color='#000000')
+        self.client.force_authenticate(self.user)
+        resp = self.client.patch(
+            f'/api/v1/tags/{tag.id}/', {'color': '#22c55e'}, format='json'
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        tag.refresh_from_db()
+        self.assertEqual(tag.color, '#22c55e')
+
+    def test_tag_list_includes_color(self):
+        _make_tag(self.org, 'Enterprise', color='#f59e0b')
+        self.client.force_authenticate(self.user)
+        resp = self.client.get('/api/v1/tags/')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        colors = {t['color'] for t in resp.data}
+        self.assertIn('#f59e0b', colors)
+
+    def test_tag_scoped_to_organization(self):
+        other_org = Organization.objects.create(name='Other Org')
+        _make_tag(other_org, 'Hidden Tag', color='#ff0000')
+        self.client.force_authenticate(self.user)
+        resp = self.client.get('/api/v1/tags/')
+        names = {t['name'] for t in resp.data}
+        self.assertNotIn('Hidden Tag', names)
+
+
+class LeadTagAssignTests(APITestCase):
+    """POST /api/v1/leads/{id}/tags/ should reconcile the lead's tag set."""
+
+    def setUp(self):
+        self.org = Organization.objects.create(name='Tag Assign Org')
+        self.user = _make_user(self.org, email='tagger@example.com')
+        self.lead = _make_lead(self.org, 'tagged@example.com')
+        self.tag_a = _make_tag(self.org, 'Tier A', color='#3b82f6')
+        self.tag_b = _make_tag(self.org, 'Tier B', color='#10b981')
+        self.tag_c = _make_tag(self.org, 'Tier C', color='#f59e0b')
+
+    def _url(self):
+        return f'/api/v1/leads/{self.lead.id}/tags/'
+
+    def test_assign_tags_to_lead(self):
+        self.client.force_authenticate(self.user)
+        resp = self.client.post(
+            self._url(),
+            {'tag_ids': [str(self.tag_a.id), str(self.tag_b.id)]},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        names = {t['name'] for t in resp.data}
+        self.assertEqual(names, {'Tier A', 'Tier B'})
+        self.assertEqual(LeadTag.objects.filter(lead=self.lead).count(), 2)
+
+    def test_reassign_tags_replaces_previous_set(self):
+        # Pre-assign tag_a
+        LeadTag.objects.create(lead=self.lead, tag=self.tag_a, organization=self.org)
+        self.client.force_authenticate(self.user)
+        # Now assign only tag_c — tag_a should be removed
+        resp = self.client.post(
+            self._url(),
+            {'tag_ids': [str(self.tag_c.id)]},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        names = {t['name'] for t in resp.data}
+        self.assertEqual(names, {'Tier C'})
+        self.assertFalse(LeadTag.objects.filter(lead=self.lead, tag=self.tag_a).exists())
+
+    def test_assign_empty_list_removes_all_tags(self):
+        LeadTag.objects.create(lead=self.lead, tag=self.tag_a, organization=self.org)
+        self.client.force_authenticate(self.user)
+        resp = self.client.post(self._url(), {'tag_ids': []}, format='json')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(LeadTag.objects.filter(lead=self.lead).count(), 0)
+
+    def test_assign_tags_from_other_org_are_silently_ignored(self):
+        other_org = Organization.objects.create(name='Other')
+        foreign_tag = _make_tag(other_org, 'Foreign')
+        self.client.force_authenticate(self.user)
+        resp = self.client.post(
+            self._url(),
+            {'tag_ids': [str(foreign_tag.id)]},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(LeadTag.objects.filter(lead=self.lead).count(), 0)
+
+    def test_assign_tags_invalid_body_returns_400(self):
+        self.client.force_authenticate(self.user)
+        resp = self.client.post(self._url(), {'tag_ids': 'not-a-list'}, format='json')
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_assign_tags_invalid_uuid_returns_400_and_keeps_tags(self):
+        LeadTag.objects.create(lead=self.lead, tag=self.tag_a, organization=self.org)
+        self.client.force_authenticate(self.user)
+        resp = self.client.post(
+            self._url(),
+            {'tag_ids': [str(self.tag_b.id), 'not-a-uuid']},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            list(LeadTag.objects.filter(lead=self.lead).values_list('tag_id', flat=True)),
+            [self.tag_a.id],
+        )
+
+    def test_lead_serializer_returns_tag_colors(self):
+        LeadTag.objects.create(lead=self.lead, tag=self.tag_a, organization=self.org)
+        self.client.force_authenticate(self.user)
+        resp = self.client.get(f'/api/v1/leads/{self.lead.id}/')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        tags = resp.data['tags']
+        self.assertEqual(len(tags), 1)
+        self.assertEqual(tags[0]['color'], '#3b82f6')
+
+
+class LeadFilterTests(APITestCase):
+    """GET /api/v1/leads/ with filter query params (Issue #244)."""
+
+    def setUp(self):
+        self.org = Organization.objects.create(name='Filter Org')
+        self.user = _make_user(self.org, email='filter@example.com')
+        self.tag_vip = _make_tag(self.org, 'VIP', color='#6366f1')
+        self.tag_cold = _make_tag(self.org, 'Cold', color='#64748b')
+
+        self.lead_active = _make_lead(self.org, 'active@example.com', global_unsubscribe=False)
+        self.lead_unsub = _make_lead(self.org, 'unsub@example.com', global_unsubscribe=True)
+        self.lead_vip = _make_lead(self.org, 'vip@example.com', global_unsubscribe=False)
+        self.lead_cold = _make_lead(self.org, 'cold@example.com', global_unsubscribe=False)
+
+        LeadTag.objects.create(lead=self.lead_vip, tag=self.tag_vip, organization=self.org)
+        LeadTag.objects.create(lead=self.lead_cold, tag=self.tag_cold, organization=self.org)
+
+    def _get(self, **params):
+        self.client.force_authenticate(self.user)
+        return self.client.get('/api/v1/leads/', params)
+
+    def test_filter_by_status_active(self):
+        resp = self._get(status='active')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        emails = {l['email'] for l in resp.data}
+        self.assertNotIn('unsub@example.com', emails)
+        self.assertIn('active@example.com', emails)
+
+    def test_filter_by_status_unsubscribed(self):
+        resp = self._get(status='unsubscribed')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        emails = {l['email'] for l in resp.data}
+        self.assertIn('unsub@example.com', emails)
+        self.assertNotIn('active@example.com', emails)
+
+    def test_filter_by_single_tag(self):
+        resp = self._get(tags=str(self.tag_vip.id))
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        emails = {l['email'] for l in resp.data}
+        self.assertIn('vip@example.com', emails)
+        self.assertNotIn('cold@example.com', emails)
+        self.assertNotIn('active@example.com', emails)
+
+    def test_filter_by_multiple_tags_returns_leads_with_all_tags(self):
+        # Assign both tags to lead_vip so it qualifies for both
+        LeadTag.objects.create(lead=self.lead_vip, tag=self.tag_cold, organization=self.org)
+        resp = self._get(tags=f'{self.tag_vip.id},{self.tag_cold.id}')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        emails = {l['email'] for l in resp.data}
+        # lead_vip has both tags — should appear
+        self.assertIn('vip@example.com', emails)
+        # lead_cold only has tag_cold — should NOT appear (missing tag_vip)
+        self.assertNotIn('cold@example.com', emails)
+
+    def test_filter_by_created_after(self):
+        resp = self._get(created_after='1970-01-01')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        # All leads were created after 1970; all should be returned
+        self.assertGreaterEqual(len(resp.data), 4)
+
+    def test_filter_by_created_before_far_future(self):
+        resp = self._get(created_before='2099-12-31')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertGreaterEqual(len(resp.data), 4)
+
+    def test_combined_tag_and_status_filter(self):
+        resp = self._get(tags=str(self.tag_vip.id), status='active')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        emails = {l['email'] for l in resp.data}
+        self.assertIn('vip@example.com', emails)
+        self.assertNotIn('unsub@example.com', emails)
+        self.assertNotIn('cold@example.com', emails)
+
+    def test_no_filter_returns_all_org_leads(self):
+        resp = self._get()
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(resp.data), 4)
+
+    def test_filter_does_not_leak_other_org_leads(self):
+        other_org = Organization.objects.create(name='Spy Org')
+        _make_lead(other_org, 'spy@example.com')
+        resp = self._get()
+        emails = {l['email'] for l in resp.data}
+        self.assertNotIn('spy@example.com', emails)
+
+    def test_filter_by_valid_random_tag_uuid_returns_200(self):
+        resp = self._get(tags=str(uuid.uuid4()))
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data, [])
+
+    def test_filter_by_invalid_tag_uuid_returns_400(self):
+        resp = self._get(tags='not-a-uuid')
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('tags', resp.data)
+
+    def test_filter_by_mixed_valid_and_invalid_tag_uuids_returns_400(self):
+        resp = self._get(tags=f'{uuid.uuid4()},not-a-uuid')
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('tags', resp.data)
+
+    def test_filter_by_invalid_created_after_returns_400(self):
+        for bad_date in ('2026-99-99', 'not-a-date'):
+            with self.subTest(bad_date=bad_date):
+                resp = self._get(created_after=bad_date)
+                self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('created_after', resp.data)
+
+    def test_filter_by_invalid_created_before_returns_400(self):
+        for bad_date in ('2026-13-01', 'invalid'):
+            with self.subTest(bad_date=bad_date):
+                resp = self._get(created_before=bad_date)
+                self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('created_before', resp.data)
+
+    def test_filter_by_valid_date_range(self):
+        today = timezone.localdate()
+        resp = self._get(
+            created_after=(today - timedelta(days=1)).isoformat(),
+            created_before=today.isoformat(),
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(resp.data), 4)
+
+        empty_resp = self._get(created_after=(today + timedelta(days=1)).isoformat())
+        self.assertEqual(empty_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(empty_resp.data, [])
+
+
+    def test_safe_ordering_fields(self):
+        for field in ('created_at', 'score', 'email', 'first_name', 'company'):
+            for prefix in ('', '-'):
+                with self.subTest(field=field, prefix=prefix):
+                    ordering = prefix + field
+                    expected = list(Lead.objects.filter(organization=self.org)
+                                    .order_by(ordering, 'pk').values_list('pk', flat=True))
+                    response = self._get(ordering=ordering)
+                    self.assertEqual(response.status_code, status.HTTP_200_OK)
+                    self.assertEqual([str(item['id']) for item in response.data],
+                                     [str(pk) for pk in expected])
+
+    def test_invalid_ordering_returns_400(self):
+        for field in ('password', 'organization__name', '--score', '', 'email,score'):
+            with self.subTest(field=field):
+                response = self._get(ordering=field)
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('ordering', response.data)
+
+    def test_multi_tag_ordering_query_count(self):
+        LeadTag.objects.create(lead=self.lead_vip, tag=self.tag_cold, organization=self.org)
+        params = {'tags': f'{self.tag_vip.id},{self.tag_cold.id}', 'ordering': 'email'}
+        with CaptureQueriesContext(connection) as queries:
+            response = self._get(**params)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual([item['email'] for item in response.data], ['vip@example.com'])
+        baseline = len(queries.captured_queries)
+        expected = ['vip@example.com']
+        for index in range(10):
+            email = f'matching{index}@example.com'
+            lead = _make_lead(self.org, email)
+            expected.append(email)
+            for tag in (self.tag_vip, self.tag_cold):
+                LeadTag.objects.create(lead=lead, tag=tag, organization=self.org)
+        with self.assertNumQueries(baseline):
+            response = self._get(**params)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual([item['email'] for item in response.data], sorted(expected))
+
+
+class LeadDataIntegrityTests(APITestCase):
+    def setUp(self):
+        self.org = Organization.objects.create(name='Integrity Org')
+        self.user = _make_user(self.org)
+        self.client.force_authenticate(self.user)
+
+    def test_lead_creation_trims_string_fields(self):
+        lead = Lead.objects.create(
+            organization=self.org,
+            email='  trim@example.com  ',
+            first_name='  Priyanshi  ',
+            last_name='  Yadav  ',
+            company='  Example Inc  ',
+            phone='  1234567890  ',
+            linkedin_url='  https://example.com/profile  ',
+        )
+
+        self.assertEqual(lead.email, 'trim@example.com')
+        self.assertEqual(lead.first_name, 'Priyanshi')
+        self.assertEqual(lead.last_name, 'Yadav')
+        self.assertEqual(lead.company, 'Example Inc')
+        self.assertEqual(lead.phone, '1234567890')
+        self.assertEqual(lead.linkedin_url, 'https://example.com/profile')
+
+    def test_lead_update_trims_string_fields(self):
+        lead = _make_lead(self.org, 'update@example.com')
+        lead.first_name = '  Updated  '
+        lead.company = '  Updated Company  '
+        lead.save()
+        lead.refresh_from_db()
+
+        self.assertEqual(lead.first_name, 'Updated')
+        self.assertEqual(lead.company, 'Updated Company')
+
+    def test_creating_duplicate_lead_returns_400_instead_of_500(self):
+        _make_lead(self.org, 'Dana@Example.com')
+
+        resp = self.client.post('/api/v1/leads/', {'email': 'dana@example.com'}, format='json')
+
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('email', resp.data)
+        self.assertEqual(Lead.objects.filter(organization=self.org).count(), 1)
+
+    def test_same_email_is_allowed_in_another_organization(self):
+        _make_lead(Organization.objects.create(name='Other Org'), 'dana@example.com')
+
+        resp = self.client.post('/api/v1/leads/', {'email': 'dana@example.com'}, format='json')
+
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+
+    def test_updating_a_lead_does_not_conflict_with_itself(self):
+        lead = _make_lead(self.org, 'dana@example.com')
+
+        resp = self.client.patch(
+            f'/api/v1/leads/{lead.id}/', {'email': 'dana@example.com', 'company': 'Acme'}, format='json'
+        )
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+
+    def test_creating_duplicate_tag_returns_400_instead_of_500(self):
+        _make_tag(self.org, 'VIP')
+
+        resp = self.client.post('/api/v1/tags/', {'name': 'vip'}, format='json')
+
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('name', resp.data)
+
+    def test_csv_upload_accepts_windows_1252_files(self):
+        content = 'email,first_name,company\njose@example.com,José,Café Ltd\n'.encode('cp1252')
+        upload = SimpleUploadedFile('excel-export.csv', content, content_type='text/csv')
+
+        resp = self.client.post('/api/v1/leads/import_csv/', {'file': upload}, format='multipart')
+
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED)
+        lead = Lead.objects.get(organization=self.org, email='jose@example.com')
+        self.assertEqual(lead.first_name, 'José')
+        self.assertEqual(lead.company, 'Café Ltd')
+
+    def test_csv_upload_rejects_oversized_files(self):
+        upload = SimpleUploadedFile('big.csv', b'email\nsomeone@example.com\n', content_type='text/csv')
+
+        with patch('leads.views.MAX_CSV_IMPORT_BYTES', 10):
+            resp = self.client.post('/api/v1/leads/import_csv/', {'file': upload}, format='multipart')
+
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(LeadImportJob.objects.filter(organization=self.org).exists())
+
+    def test_csv_import_updates_existing_lead_regardless_of_email_case(self):
+        _make_lead(self.org, 'dana@example.com', first_name='Old')
+
+        import_leads_from_csv('email,first_name\nDANA@Example.com,New\n', str(self.org.id))
+
+        leads = Lead.objects.filter(organization=self.org)
+        self.assertEqual(leads.count(), 1)
+        self.assertEqual(leads.get().first_name, 'New')
+
+    def test_listing_leads_does_not_query_tags_once_per_lead(self):
+        tag = _make_tag(self.org, 'VIP')
+
+        def add_tagged_leads(prefix, count):
+            for index in range(count):
+                lead = _make_lead(self.org, f'{prefix}{index}@example.com')
+                LeadTag.objects.create(organization=self.org, lead=lead, tag=tag)
+
+        def count_list_queries():
+            with CaptureQueriesContext(connection) as queries:
+                resp = self.client.get('/api/v1/leads/')
+            self.assertEqual(resp.status_code, status.HTTP_200_OK)
+            return len(queries.captured_queries)
+
+        add_tagged_leads('first', 2)
+        baseline = count_list_queries()
+        add_tagged_leads('more', 5)
+
+        self.assertEqual(count_list_queries(), baseline)
+
+
+class LeadNameCapitalizationTests(APITestCase):
+    def setUp(self):
+        self.org = Organization.objects.create(name='Name Org')
+        self.user = _make_user(self.org, email='names@example.com')
+        self.client.force_authenticate(self.user)
+
+    def test_lowercase_names_are_capitalized_on_create(self):
+        lead = _make_lead(self.org, 'john@example.com', first_name='john', last_name='smith')
+
+        lead.refresh_from_db()
+        self.assertEqual(lead.first_name, 'John')
+        self.assertEqual(lead.last_name, 'Smith')
+
+    def test_each_name_part_is_capitalized(self):
+        lead = _make_lead(self.org, 'mj@example.com', first_name='mary-jane', last_name="o'neil van dyke")
+
+        self.assertEqual(lead.first_name, 'Mary-Jane')
+        self.assertEqual(lead.last_name, "O'Neil Van Dyke")
+
+    def test_unicode_apostrophes_and_hyphens_separate_name_parts(self):
+        lead = _make_lead(self.org, 'uni@example.com', first_name='mary‑jane', last_name='o’neil')
+
+        self.assertEqual(lead.first_name, 'Mary‑Jane')
+        self.assertEqual(lead.last_name, 'O’Neil')
+
+    def test_other_punctuation_separates_name_parts(self):
+        lead = _make_lead(self.org, 'punct@example.com', first_name='j.r.', last_name='anne/marie oʼneil')
+
+        self.assertEqual(lead.first_name, 'J.R.')
+        self.assertEqual(lead.last_name, 'Anne/Marie OʼNeil')
+
+    def test_combining_accents_stay_inside_name_part(self):
+        lead = _make_lead(self.org, 'jose@example.com', first_name='jóse', last_name='garcía-lópez')
+
+        self.assertEqual(lead.first_name, 'Jóse')
+        self.assertEqual(lead.last_name, 'García-López')
+
+    def test_combining_marks_outside_latin_ranges_stay_inside_name_part(self):
+        # U+0483 (Cyrillic titlo) is a combining mark outside the U+0300 block.
+        lead = _make_lead(self.org, 'cyr@example.com', first_name='а҃б')
+
+        self.assertEqual(lead.first_name, 'А҃б')
+
+    def test_capitalization_never_makes_a_name_longer(self):
+        # "ß".upper() is "SS"; uppercasing it would push a 100-char name past max_length.
+        long_name = 'ß' + 'a' * 99
+        lead = _make_lead(self.org, 'long@example.com', first_name=long_name, last_name='ŉoel')
+
+        lead.refresh_from_db()
+        self.assertEqual(lead.first_name, long_name)
+        self.assertEqual(len(lead.first_name), Lead._meta.get_field('first_name').max_length)
+        self.assertEqual(lead.last_name, 'ŉoel')
+
+    def test_capitalize_name_keeps_length_for_every_character(self):
+        from leads.models import capitalize_name
+
+        for codepoint in range(0x10000):
+            char = chr(codepoint)
+            if char.isalnum() and char == char.lower():
+                self.assertEqual(len(capitalize_name(char)), 1, msg=f'U+{codepoint:04X}')
+
+    def test_names_with_existing_capitals_are_left_alone(self):
+        lead = _make_lead(self.org, 'mc@example.com', first_name='DeShawn', last_name='McDonald')
+
+        self.assertEqual(lead.first_name, 'DeShawn')
+        self.assertEqual(lead.last_name, 'McDonald')
+
+    def test_empty_and_missing_names_are_unchanged(self):
+        lead = _make_lead(self.org, 'blank@example.com', first_name='', last_name=None)
+
+        self.assertEqual(lead.first_name, '')
+        self.assertIsNone(lead.last_name)
+
+    def test_names_are_capitalized_when_created_through_the_api(self):
+        resp = self.client.post(
+            '/api/v1/leads/',
+            {'email': 'api@example.com', 'first_name': 'ana', 'last_name': 'lopez'},
+            format='json',
+        )
+
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(resp.data['first_name'], 'Ana')
+        self.assertEqual(resp.data['last_name'], 'Lopez')
+
+    def test_names_are_capitalized_on_csv_import(self):
+        import_leads_from_csv('email,first_name,last_name\nlee@example.com,lee, chen \n', str(self.org.id))
+
+        lead = Lead.objects.get(organization=self.org, email='lee@example.com')
+        self.assertEqual(lead.first_name, 'Lee')
+        self.assertEqual(lead.last_name, 'Chen')
+
+
+class LeadScrapeTests(APITestCase):
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from tenants.models import Organization
+        User = get_user_model()
+        self.org = Organization.objects.create(name='Scrape Org')
+        self.other_org = Organization.objects.create(name='Other Org')
+        self.user = User.objects.create_user(
+            email='scraper@example.com',
+            password='password123',
+            organization=self.org,
+        )
+        self.client.force_authenticate(user=self.user)
+
+    def test_scrape_gemini_key_precedence(self):
+        from leads.tasks import _extract_leads_with_gemini
+
+        for workspace, server, expected in [
+            (' workspace ', '', 'workspace'),
+            ('workspace', 'server', 'workspace'),
+            ('  ', ' server ', 'server'),
+            (None, 'server', 'server'),
+        ]:
+            with self.subTest(workspace=workspace, server=server), self.settings(
+                GEMINI_API_KEY=server, GEMINI_MODEL='test-model',
+            ), patch('google.generativeai.configure') as configure, patch(
+                'google.generativeai.GenerativeModel',
+            ) as model:
+                self.org.gemini_api_key = workspace
+                model.return_value.generate_content.return_value.text = '[{"email":"a@example.org"}]'
+                result = _extract_leads_with_gemini('<p>Acme</p>', 'Acme', self.org)
+                configure.assert_called_once_with(api_key=expected)
+                model.assert_called_once_with('test-model')
+                self.assertEqual(result, [{'email': 'a@example.org'}])
+
+    @override_settings(GEMINI_API_KEY='')
+    def test_unconfigured_or_disabled_scraping_never_queues(self):
+        from leads.models import LeadScrapeJob
+        from leads.tasks import ScrapeConfigurationError, _extract_leads_with_gemini
+
+        for enabled, key, detail in [(True, ' ', 'Gemini API key'), (False, 'tenant-key', 'disabled')]:
+            with self.subTest(enabled=enabled), patch('leads.tasks.scrape_leads_task.delay') as delay, patch(
+                'google.generativeai.configure',
+            ) as configure:
+                self.org.enable_ai_personalization = enabled
+                self.org.gemini_api_key = key
+                self.org.save()
+                with self.assertRaisesRegex(ScrapeConfigurationError, detail):
+                    _extract_leads_with_gemini('<p>Acme</p>', 'Acme', self.org)
+                response = self.client.post(
+                    '/api/v1/leads/scrape/', {'query': 'Software startups', 'limit': 25}, format='json',
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(detail, response.data['detail'])
+                self.assertFalse(LeadScrapeJob.objects.filter(organization=self.org).exists())
+                delay.assert_not_called()
+                configure.assert_not_called()
+
+    @override_settings(GEMINI_API_KEY='')
+    def test_scrape_task_rechecks_configuration_before_navigation(self):
+        from leads.models import LeadScrapeJob
+        from leads.tasks import ScrapeConfigurationError, scrape_leads_task
+
+        job = LeadScrapeJob.objects.create(organization=self.org, query='Acme')
+        with patch('leads.tasks._fetch_page_html') as fetch:
+            with self.assertRaises(ScrapeConfigurationError):
+                scrape_leads_task(str(job.id))
+        fetch.assert_not_called()
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'FAILED')
+        self.assertIn('Gemini API key', job.error_message)
+
+    @override_settings(GEMINI_API_KEY='server-secret')
+    def test_scrape_provider_error_does_not_expose_credentials(self):
+        from leads.tasks import _extract_leads_with_gemini
+
+        with patch('google.generativeai.configure', side_effect=ValueError('server-secret')):
+            with self.assertRaises(RuntimeError) as error:
+                _extract_leads_with_gemini('<p>Acme</p>', 'Acme', self.org)
+        self.assertNotIn('server-secret', str(error.exception))
+
+    @override_settings(GEMINI_API_KEY='')
+    def test_start_scrape_job_and_status_and_history(self):
+        self.org.gemini_api_key = 'workspace-key'
+        self.org.save(update_fields=['gemini_api_key'])
+        from unittest.mock import patch
+        from leads.models import LeadScrapeJob
+
+        with patch('leads.tasks.scrape_leads_task.delay') as mocked_delay:
+            res = self.client.post(
+                '/api/v1/leads/scrape/',
+                {'query': 'Software startups in Austin', 'limit': 25, 'sources': ['yellowpages']},
+                format='json',
+            )
+        self.assertEqual(res.status_code, 202)
+        job_id = res.data['id']
+        mocked_delay.assert_called_once_with(job_id)
+
+        status_res = self.client.get(f'/api/v1/leads/scrape/{job_id}/status/')
+        self.assertEqual(status_res.status_code, 200)
+        self.assertEqual(status_res.data['query'], 'Software startups in Austin')
+
+        history_res = self.client.get('/api/v1/leads/scrape/history/')
+        self.assertEqual(history_res.status_code, 200)
+        self.assertEqual(len(history_res.data), 1)
+
+        # Tenant isolation: cannot view another org's job
+        other_job = LeadScrapeJob.objects.create(organization=self.other_org, query='Other')
+        iso_res = self.client.get(f'/api/v1/leads/scrape/{other_job.id}/status/')
+        self.assertEqual(iso_res.status_code, 404)
+
+    def test_scrape_rate_limits_and_max_limit(self):
+        from leads.models import LeadScrapeJob
+
+        # Max 200 leads validation
+        res_max = self.client.post(
+            '/api/v1/leads/scrape/',
+            {'query': 'Dentists', 'limit': 201},
+            format='json',
+        )
+        self.assertEqual(res_max.status_code, 400)
+
+        # Concurrent job blocked
+        LeadScrapeJob.objects.create(organization=self.org, query='Running', status='RUNNING')
+        res_concurrent = self.client.post(
+            '/api/v1/leads/scrape/',
+            {'query': 'Plumbers', 'limit': 10},
+            format='json',
+        )
+        self.assertEqual(res_concurrent.status_code, 429)
+
+    @override_settings(GEMINI_API_KEY='server-key')
+    def test_scrape_leads_task_deduplicates_and_inserts(self):
+        from unittest.mock import patch
+        from leads.models import Lead, LeadScrapeJob
+        from leads.tasks import scrape_leads_task
+
+        Lead.objects.create(organization=self.org, email='existing@acme.com', first_name='Old')
+        job = LeadScrapeJob.objects.create(
+            organization=self.org,
+            query='Acme leads',
+            limit=10,
+            sources=['yellowpages'],
+        )
+
+        extracted_payload = [
+            {'first_name': 'Old', 'last_name': 'Dup', 'email': 'existing@acme.com', 'company': 'Acme'},
+            {'first_name': 'Jane', 'last_name': 'Doe', 'email': 'jane@acme.com', 'company': 'Acme', 'phone': '555-0100'},
+        ]
+
+        with patch('leads.tasks._is_allowed_by_robots', return_value=True), \
+             patch('leads.tasks._fetch_page_html', return_value='<html><body>Acme</body></html>'), \
+             patch('leads.tasks._extract_leads_with_gemini', return_value=extracted_payload) as extract:
+            count = scrape_leads_task(str(job.id))
+        extract.assert_called_once_with('<html><body>Acme</body></html>', job.query, organization=self.org)
+
+        self.assertEqual(count, 1)
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'COMPLETED')
+        self.assertEqual(job.leads_found, 1)
+        self.assertTrue(Lead.objects.filter(organization=self.org, email='jane@acme.com').exists())
+
+    def test_scrape_leads_task_validates_fields_and_skips_blocked_domains(self):
+        from unittest.mock import patch
+        from leads.models import BlockedDomain, Lead, LeadScrapeJob
+        from leads.tasks import scrape_leads_task
+
+        blocked = BlockedDomain.objects.create(organization=self.org, domain='blocked.com')
+        # Simulate a legacy row that predates model normalization.
+        BlockedDomain.objects.filter(pk=blocked.pk).update(domain='BLOCKED.Com')
+        BlockedDomain.objects.create(organization=self.other_org, domain='valid.com')
+        job = LeadScrapeJob.objects.create(
+            organization=self.org,
+            query='Tech leads',
+            limit=10,
+            sources=['yellowpages'],
+        )
+
+        long_linkedin = 'https://linkedin.com/in/' + ('a' * 300)
+        extracted_payload = [
+            {'first_name': 'bad', 'last_name': 'email', 'email': 'not-an-email', 'company': 'X'},
+            {'first_name': 'sub', 'last_name': 'blocked', 'email': 'user@mail.blocked.com', 'company': 'Blocked'},
+            {
+                'first_name': '  alice ',
+                'last_name': "o'neil",
+                'email': 'alice@valid.com',
+                'company': '  Valid Co ',
+                'phone': ' 555-1234 ',
+                'linkedin_url': long_linkedin,
+            },
+            {
+                'first_name': 'bob',
+                'last_name': 'smith',
+                'email': 'bob@valid.com',
+                'linkedin_url': 'javascript:alert(1)',
+            },
+        ]
+
+        with patch('leads.tasks.require_scrape_gemini_key', return_value='test-key'), \
+             patch('leads.tasks._is_allowed_by_robots', return_value=True), \
+             patch('leads.tasks._fetch_page_html', return_value='<html><body>Tech</body></html>'), \
+             patch('leads.tasks._extract_leads_with_gemini', return_value=extracted_payload):
+            count = scrape_leads_task(str(job.id))
+
+        self.assertEqual(count, 2)
+        alice = Lead.objects.get(organization=self.org, email='alice@valid.com')
+        self.assertEqual(alice.first_name, 'Alice')
+        self.assertEqual(alice.last_name, "O'Neil")
+        self.assertEqual(alice.company, 'Valid Co')
+        self.assertEqual(len(alice.linkedin_url), 255)
+
+        bob = Lead.objects.get(organization=self.org, email='bob@valid.com')
+        self.assertIsNone(bob.linkedin_url)
+        self.assertFalse(Lead.objects.filter(organization=self.org, email='user@mail.blocked.com').exists())
+
+
+class LeadExportCsvTests(APITestCase):
+    export_url = '/api/v1/leads/export-csv/'
+    expected_headers = [
+        'Email',
+        'First Name',
+        'Last Name',
+        'Company',
+        'Phone',
+        'LinkedIn URL',
+        'Score',
+        'Status',
+        'Tags',
+        'Created At',
+    ]
+
+    def setUp(self):
+        self.org = Organization.objects.create(name='Export Org')
+        self.other_org = Organization.objects.create(name='Other Export Org')
+        self.user = _make_user(self.org, email='exporter@example.com')
+        self.tag_vip = _make_tag(self.org, 'VIP')
+        self.lead_active = _make_lead(
+            self.org,
+            'alice@example.com',
+            first_name='Alice',
+            last_name='Smith',
+            company='Acme Corp',
+            phone='5551234',
+            linkedin_url='https://linkedin.com/in/alice',
+            score=42,
+            global_unsubscribe=False,
+        )
+        LeadTag.objects.create(lead=self.lead_active, tag=self.tag_vip, organization=self.org)
+        self.lead_unsub = _make_lead(
+            self.org,
+            'bob@example.com',
+            first_name='Bob',
+            last_name='Jones',
+            company='Beta Inc',
+            global_unsubscribe=True,
+        )
+        self.other_lead = _make_lead(
+            self.other_org,
+            'secret@other.example.com',
+            first_name='Other',
+            last_name='Tenant',
+        )
+
+    @staticmethod
+    def _parse_csv(response):
+        content = response.content.decode('utf-8')
+        return list(csv.reader(io.StringIO(content)))
+
+    def test_authenticated_user_can_export_leads_with_headers_and_metadata(self):
+        self.client.force_authenticate(self.user)
+        response = self.client.get(self.export_url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response['Content-Type'], 'text/csv; charset=utf-8')
+        self.assertEqual(response['Content-Disposition'], 'attachment; filename="leads.csv"')
+
+        rows = self._parse_csv(response)
+        self.assertEqual(rows[0], self.expected_headers)
+        self.assertEqual(len(rows), 3)
+
+        by_email = {row[0]: row for row in rows[1:]}
+        self.assertIn('alice@example.com', by_email)
+        self.assertIn('bob@example.com', by_email)
+        self.assertNotIn('secret@other.example.com', by_email)
+
+        alice_row = by_email['alice@example.com']
+        self.assertEqual(alice_row[1], 'Alice')
+        self.assertEqual(alice_row[2], 'Smith')
+        self.assertEqual(alice_row[3], 'Acme Corp')
+        self.assertEqual(alice_row[4], '5551234')
+        self.assertEqual(alice_row[5], 'https://linkedin.com/in/alice')
+        self.assertEqual(alice_row[6], '42')
+        self.assertEqual(alice_row[7], 'Active')
+        self.assertEqual(alice_row[8], 'VIP')
+
+        bob_row = by_email['bob@example.com']
+        self.assertEqual(bob_row[7], 'Unsubscribed')
+
+    def test_export_respects_filters(self):
+        self.client.force_authenticate(self.user)
+
+        active_resp = self.client.get(self.export_url, {'status': 'active'})
+        active_rows = self._parse_csv(active_resp)
+        self.assertEqual({row[0] for row in active_rows[1:]}, {'alice@example.com'})
+
+        tag_resp = self.client.get(self.export_url, {'tags': str(self.tag_vip.id)})
+        tag_rows = self._parse_csv(tag_resp)
+        self.assertEqual({row[0] for row in tag_rows[1:]}, {'alice@example.com'})
+
+    def test_export_respects_search_param(self):
+        self.client.force_authenticate(self.user)
+        for query, expected_emails in (
+            ('Beta', {'bob@example.com'}),
+            ('Alice Smith', {'alice@example.com'}),
+            ('VIP', {'alice@example.com'}),
+        ):
+            with self.subTest(search=query):
+                response = self.client.get(self.export_url, {'search': query})
+                rows = self._parse_csv(response)
+                self.assertEqual({row[0] for row in rows[1:]}, expected_emails)
+
+    def test_export_enforces_organization_isolation(self):
+        other_user = _make_user(self.other_org, email='other@example.com')
+        self.client.force_authenticate(other_user)
+
+        response = self.client.get(self.export_url)
+        rows = self._parse_csv(response)
+        emails = {row[0] for row in rows[1:]}
+        self.assertEqual(emails, {'secret@other.example.com'})
+        self.assertNotIn('alice@example.com', emails)
+        self.assertNotIn('bob@example.com', emails)
+
+    def test_export_sanitizes_formula_injection_values(self):
+        from leads.views import sanitize_csv_cell
+
+        payloads = {
+            '=SUM(1,2)': "'=SUM(1,2)",
+            '+1+2': "'+1+2",
+            '-1-2': "'-1-2",
+            '@SUM(A1)': "'@SUM(A1)",
+            '\tcmd': "'\tcmd",
+            '\rcmd': "'\rcmd",
+            'Normal Value': 'Normal Value',
+            None: '',
+        }
+        for raw, expected in payloads.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(sanitize_csv_cell(raw), expected)
+
+        _make_lead(
+            self.org,
+            'formula@example.com',
+            first_name='=HYPERLINK("http://evil")',
+            last_name='+cmd',
+            company='-1+2',
+            phone='@SUM(1,1)',
+        )
+        self.client.force_authenticate(self.user)
+        response = self.client.get(self.export_url, {'search': 'formula@example.com'})
+        rows = self._parse_csv(response)
+        self.assertEqual(len(rows), 2)
+        row = rows[1]
+        self.assertEqual(row[1], '\'=HYPERLINK("http://evil")')
+        self.assertEqual(row[2], "'+Cmd")
+        self.assertEqual(row[3], "'-1+2")
+        self.assertEqual(row[4], "'@SUM(1,1)")
+
+        stored = Lead.objects.get(organization=self.org, email='formula@example.com')
+        self.assertEqual(stored.first_name, '=HYPERLINK("http://evil")')
+        self.assertEqual(stored.company, '-1+2')
+
+    def test_export_handles_empty_result_set(self):
+        self.client.force_authenticate(self.user)
+        response = self.client.get(self.export_url, {'search': 'nonexistent-lead-xyz'})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response['Content-Type'], 'text/csv; charset=utf-8')
+        rows = self._parse_csv(response)
+        self.assertEqual(rows, [self.expected_headers])
+
+    def test_unauthenticated_user_cannot_export_csv(self):
+        response = self.client.get(self.export_url)
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)

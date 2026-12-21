@@ -1,0 +1,3216 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Campaign Builder - LeadOrbit</title>
+    <script src="./theme-boot.js"></script>
+    <!-- SEO Meta Tags -->
+    <meta name="description" content="LeadOrbit - Campaign Builder. Design multi-step outreach sequences with email, SMS, calls.">
+    <meta name="keywords" content="campaign builder, sequence builder, outreach workflow, automation">
+    <meta name="author" content="LeadOrbit Team">
+    <meta property="og:title" content="LeadOrbit - Campaign Builder">
+    <meta property="og:description" content="Design powerful outreach sequences in LeadOrbit campaign builder.">
+    <meta property="og:type" content="website">
+    <meta property="og:site_name" content="LeadOrbit">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="LeadOrbit - Campaign Builder">
+    <meta name="twitter:description" content="LeadOrbit campaign builder - Create multi-step sequences.">
+    <link rel="icon" type="image/png" href="/favicon.png">
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link href="./theme.css" rel="stylesheet">
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        * {
+            font-family: 'Inter', sans-serif;
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            overflow: hidden;
+            background: #050811;
+            color: #f8fafc;
+        }
+
+        /* ── Top Bar ─────────────────────── */
+        .top-bar {
+            height: 56px;
+            background: #090e1a;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0 20px;
+            z-index: 10;
+        }
+        .top-bar .campaign-name {
+            border: none;
+            background: transparent;
+            font-weight: 700;
+            font-size: 1rem;
+            width: 280px;
+            padding: 4px 8px;
+            border-radius: 6px;
+            color: #f8fafc;
+        }
+
+        .top-bar .campaign-name:focus {
+            outline: 2px solid #3b82f6;
+            background: #0f172a;
+        }
+        /* Campaign ID and copy button */
+.campaign-id-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 7px;
+    color: #94a3b8;
+    font-size: 0.72rem;
+    white-space: nowrap;
+}
+
+.campaign-id-wrap[hidden] {
+    display: none;
+}
+
+.campaign-id-value {
+    max-width: 150px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: #cbd5e1;
+    font-family: monospace;
+}
+
+.copy-campaign-id-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2px 5px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: #93c5fd;
+    cursor: pointer;
+}
+
+.copy-campaign-id-btn:hover,
+.copy-campaign-id-btn:focus-visible {
+    background: rgba(59, 130, 246, 0.18);
+    color: #fff;
+    outline: none;
+}
+
+.app-toast {
+    position: fixed;
+    right: 24px;
+    bottom: 24px;
+    z-index: 1080;
+    padding: 10px 16px;
+    border-radius: 8px;
+    background: #064e3b;
+    color: #ecfdf5;
+    font-size: 14px;
+    opacity: 0;
+    transform: translateY(8px);
+    pointer-events: none;
+    transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+.app-toast.visible {
+    opacity: 1;
+    transform: translateY(0);
+}
+
+        .tab-pills {
+            display: flex;
+            gap: 4px;
+            background: #0f172a;
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            border-radius: 8px;
+            padding: 3px;
+        }
+
+        .tab-pills .tab {
+            padding: 6px 18px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 0.85rem;
+            font-weight: 500;
+            color: #94a3b8;
+            transition: all .15s;
+        }
+
+        .tab-pills .tab.active {
+            background: #1e293b;
+            color: #fff;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, .4);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+        }
+
+        .tab-pills .tab:hover:not(.active) {
+            color: #f8fafc;
+        }
+
+        .status-toggle {
+            width: 42px;
+            height: 22px;
+            border-radius: 999px;
+            border: none;
+            cursor: pointer;
+            position: relative;
+            transition: background .2s;
+        }
+
+        .status-toggle.off {
+            background: #334155;
+        }
+
+        .status-toggle.on {
+            background: #10b981;
+        }
+
+        .status-toggle::after {
+            content: '';
+            width: 18px;
+            height: 18px;
+            background: #fff;
+            border-radius: 50%;
+            position: absolute;
+            top: 2px;
+            transition: left .2s;
+        }
+
+        .status-toggle.off::after {
+            left: 2px;
+        }
+
+        .status-toggle.on::after {
+            left: 22px;
+        }
+
+        /* ── Main Layout: Canvas + Editor Panel ── */
+        .main-layout {
+            display: flex;
+            height: calc(100vh - 56px);
+        }
+
+        .canvas-area {
+            flex: 1;
+            overflow: auto;
+            padding: 24px;
+            display: flex;
+            flex-direction: column;
+            align-items: stretch;
+            background-color: #070b14;
+            background-image: radial-gradient(rgba(255, 255, 255, 0.12) 1.2px, transparent 1.2px);
+            background-size: 24px 24px;
+            position: relative;
+        }
+
+        .editor-panel {
+            width: 480px;
+            background: #090e1a;
+            border-left: 1px solid rgba(255, 255, 255, 0.08);
+            overflow-y: auto;
+            padding: 24px;
+            flex-shrink: 0;
+            color: #f8fafc;
+        }
+
+        .editor-panel.hidden {
+            display: none;
+        }
+
+        /* ── Canvas Toolbar (n8n Floating Bar) ── */
+        .canvas-toolbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            background: rgba(15, 23, 42, 0.85);
+            backdrop-filter: blur(12px);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            border-radius: 12px;
+            padding: 8px 18px;
+            margin-bottom: 20px;
+            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+            width: 100%;
+            max-width: 1200px;
+            color: #f8fafc;
+        }
+
+        .canvas-toolbar .text-dark {
+            color: #f8fafc !important;
+        }
+
+        /* ── Viewport & Zoom Support ────────── */
+        .sequence-viewport {
+            width: 100%;
+            overflow: auto;
+            display: flex;
+            flex-direction: column;
+            align-items: flex-start;
+            min-height: 450px;
+        }
+
+        /* ── Sequence Flow Layout Wrapper ── */
+        .sequence-flow-wrapper {
+            display: flex;
+            width: 100%;
+            transition: transform 0.15s ease-out;
+            transform-origin: top left;
+        }
+
+        /* Horizontal Layout (Left to Right) */
+        .sequence-flow-wrapper.horizontal {
+            flex-direction: row;
+            align-items: center;
+            justify-content: flex-start;
+            padding: 40px 30px;
+            min-height: 380px;
+        }
+
+        .sequence-flow-wrapper.horizontal .connector {
+            display: flex;
+            flex-direction: row;
+            align-items: center;
+            flex-shrink: 0;
+        }
+
+        .sequence-flow-wrapper.horizontal .connector-line {
+            width: 36px;
+            height: 2px;
+            background: #334155;
+            transition: background 0.2s;
+        }
+
+        .sequence-flow-wrapper.horizontal .flow-node {
+            min-width: 250px;
+            max-width: 285px;
+            flex-shrink: 0;
+        }
+
+        .sequence-flow-wrapper.horizontal .branch-container {
+            display: flex;
+            flex-direction: column;
+            gap: 24px;
+            position: relative;
+            padding-left: 20px;
+            flex-shrink: 0;
+        }
+
+        .sequence-flow-wrapper.horizontal .branch-container::before {
+            content: '';
+            position: absolute;
+            top: 15px;
+            bottom: 15px;
+            left: 0;
+            width: 2px;
+            height: auto;
+            transform: none;
+            background: #334155;
+        }
+
+        .sequence-flow-wrapper.horizontal .branch-column {
+            display: flex;
+            flex-direction: row;
+            align-items: center;
+            gap: 10px;
+            min-width: auto;
+        }
+
+        .sequence-flow-wrapper.horizontal .branch-column::before {
+            content: '';
+            width: 18px;
+            height: 2px;
+            background: #334155;
+        }
+
+        .sequence-flow-wrapper.horizontal .branch-label {
+            margin-bottom: 0;
+        }
+
+        /* Vertical Layout (Top to Bottom) */
+        .sequence-flow-wrapper.vertical {
+            flex-direction: column;
+            align-items: center;
+            padding: 20px 0 40px 0;
+        }
+
+        .sequence-flow-wrapper.vertical .connector {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+
+        .sequence-flow-wrapper.vertical .connector-line {
+            width: 2px;
+            height: 28px;
+            background: #334155;
+        }
+
+        .sequence-flow-wrapper.vertical .flow-node {
+            min-width: 270px;
+            max-width: 320px;
+        }
+
+        .sequence-flow-wrapper.vertical .branch-container {
+            display: flex;
+            gap: 80px;
+            position: relative;
+        }
+
+        .sequence-flow-wrapper.vertical .branch-container::before {
+            content: '';
+            position: absolute;
+            top: 0;
+            left: 50%;
+            transform: translateX(-50%);
+            width: calc(100% - 40px);
+            height: 2px;
+            background: #334155;
+        }
+
+        .sequence-flow-wrapper.vertical .branch-column {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            min-width: 140px;
+        }
+
+        /* ── Flow Nodes (n8n Style Cards) ── */
+        .flow-node {
+            background: #0f172a;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            border-radius: 12px;
+            padding: 14px 18px;
+            min-width: 250px;
+            max-width: 285px;
+            cursor: pointer;
+            transition: all .2s cubic-bezier(0.4, 0, 0.2, 1);
+            position: relative;
+            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+        }
+
+        .flow-node:hover {
+            border-color: #3b82f6;
+            box-shadow: 0 8px 24px rgba(59, 130, 246, 0.2);
+            transform: translateY(-2px);
+        }
+
+        .flow-node.selected {
+            border-color: #3b82f6;
+            box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25), 0 8px 24px rgba(59, 130, 246, 0.2);
+        }
+
+        .flow-node.start-node {
+            background: #0f172a;
+            border: 2px dashed rgba(255, 255, 255, 0.2);
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+        }
+
+        /* n8n Node Connection Ports */
+        .node-port {
+            width: 10px;
+            height: 10px;
+            background: #64748b;
+            border: 2px solid #0f172a;
+            border-radius: 50%;
+            position: absolute;
+            top: 50%;
+            transform: translateY(-50%);
+            box-shadow: 0 1px 3px rgba(0,0,0,0.4);
+            transition: all 0.2s;
+        }
+
+        .flow-node:hover .node-port, .flow-node.selected .node-port {
+            background: #3b82f6;
+        }
+
+        .node-port.input-port {
+            left: -5px;
+        }
+
+        .node-port.output-port {
+            right: -5px;
+        }
+
+        .flow-node .node-icon {
+            width: 34px;
+            height: 34px;
+            border-radius: 10px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 1rem;
+            flex-shrink: 0;
+            box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+        }
+
+        .flow-node .node-icon.email {
+            background: rgba(59, 130, 246, 0.2);
+            color: #60a5fa;
+        }
+
+        .flow-node .node-icon.wait {
+            background: rgba(245, 158, 11, 0.2);
+            color: #fbbf24;
+        }
+
+        .flow-node .node-icon.linkedin {
+            background: rgba(99, 102, 241, 0.2);
+            color: #818cf8;
+        }
+
+        .flow-node .node-icon.condition {
+            background: rgba(236, 72, 153, 0.2);
+            color: #f472b6;
+        }
+
+        .flow-node .node-icon.manual {
+            background: rgba(16, 185, 129, 0.2);
+            color: #34d399;
+        }
+
+        .flow-node .node-icon.sms {
+            background: rgba(34, 197, 94, 0.2);
+            color: #4ade80;
+        }
+
+        .flow-node .node-icon.call {
+            background: rgba(249, 115, 22, 0.2);
+            color: #fb923c;
+        }
+
+        .flow-node .node-label {
+            font-weight: 700;
+            font-size: 0.88rem;
+            color: #f8fafc;
+        }
+
+        .flow-node .node-meta {
+            font-size: 0.76rem;
+            color: #94a3b8;
+            margin-top: 2px;
+        }
+
+        .node-error {
+            color: #f87171;
+            font-size: 0.75rem;
+            font-weight: 500;
+        }
+
+        /* ── Connectors & Add Buttons (n8n style) ──── */
+        .add-btn {
+            width: 26px;
+            height: 26px;
+            border-radius: 50%;
+            border: 1.5px solid rgba(255, 255, 255, 0.15);
+            background: #0f172a;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 0.85rem;
+            color: #cbd5e1;
+            box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+            transition: all .2s ease;
+        }
+
+        .add-btn:hover {
+            border-color: #3b82f6;
+            color: #3b82f6;
+            background: #1e293b;
+            transform: scale(1.15);
+            box-shadow: 0 4px 12px rgba(59, 130, 246, 0.35);
+        }
+
+        .branch-label {
+            font-size: 0.75rem;
+            font-weight: 700;
+            padding: 2px 12px;
+            border-radius: 99px;
+            margin-bottom: 8px;
+        }
+
+        .branch-label.yes {
+            background: rgba(16, 185, 129, 0.2);
+            color: #34d399;
+            border: 1px solid rgba(16, 185, 129, 0.3);
+        }
+
+        .branch-label.no {
+            background: rgba(239, 68, 68, 0.2);
+            color: #f87171;
+            border: 1px solid rgba(239, 68, 68, 0.3);
+        }
+
+        /* ── Add Step Modal ──────────────── */
+        .step-picker {
+            position: fixed;
+            inset: 0;
+            background: rgba(0, 0, 0, .65);
+            backdrop-filter: blur(8px);
+            z-index: 100;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        dialog.step-picker:not([open]),
+        dialog.template-library-modal:not([open]) {
+            display: none;
+        }
+
+        dialog.step-picker, dialog.template-library-modal {
+            width: 100%;
+            height: 100%;
+            max-width: none;
+            max-height: none;
+            margin: 0;
+            padding: 16px;
+            border: 0;
+            color: inherit;
+        }
+
+        .step-picker-card { max-width: 100%; }
+
+        .template-confirm-dialog {
+            width: min(500px, calc(100% - 32px));
+            max-width: none;
+            padding: 0;
+            border: 0;
+            background: transparent;
+            color: inherit;
+        }
+
+        .template-confirm-dialog::backdrop { background: rgba(0, 0, 0, .6); }
+        .template-confirm-dialog .modal-dialog { margin: 0; }
+        .step-type:focus-visible, .picker-tabs .ptab:focus-visible {
+            outline: 2px solid var(--focus-ring, #60a5fa);
+            outline-offset: 2px;
+        }
+
+        .step-picker-card {
+            background: #090e1a;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            border-radius: 14px;
+            padding: 24px;
+            width: 520px;
+            max-height: 75vh;
+            overflow-y: auto;
+            box-shadow: 0 20px 60px rgba(0, 0, 0, .5);
+            color: #f8fafc;
+        }
+
+        .template-library-modal {
+            position: fixed;
+            inset: 0;
+            background: rgba(0, 0, 0, 0.65);
+            backdrop-filter: blur(8px);
+            z-index: 110;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }
+
+        .template-library-card {
+            background: #090e1a;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            border-radius: 18px;
+            width: min(960px, 100%);
+            max-height: 80vh;
+            overflow-y: auto;
+            box-shadow: 0 24px 80px rgba(0, 0, 0, 0.5);
+            padding: 24px;
+            color: #f8fafc;
+        }
+
+        .template-library-card h5 {
+            margin-bottom: 10px;
+            font-weight: 700;
+            color: #f8fafc;
+        }
+
+        .template-list {
+            display: grid;
+            gap: 12px;
+        }
+
+        .template-item {
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            border-radius: 12px;
+            padding: 16px;
+            background: #0f172a;
+            color: #f8fafc;
+        }
+
+        .template-item .template-item-name {
+            font-weight: 700;
+            margin-bottom: 6px;
+            color: #f8fafc;
+        }
+
+        .template-item .template-item-meta {
+            font-size: 0.78rem;
+            color: #94a3b8;
+            margin-bottom: 10px;
+        }
+
+        .template-item .template-item-body {
+            font-size: 0.9rem;
+            white-space: pre-wrap;
+            color: #cbd5e1;
+            margin-bottom: 12px;
+        }
+
+        .step-picker-card h5 {
+            font-weight: 700;
+            margin-bottom: 16px;
+            color: #f8fafc;
+        }
+
+        .step-type {
+            display: flex;
+            align-items: center;
+            gap: 14px;
+            padding: 12px 14px;
+            border-radius: 10px;
+            cursor: pointer;
+            transition: all .15s;
+            border: 1px solid rgba(255, 255, 255, 0.04);
+        }
+
+        .step-type:hover {
+            background: #0f172a;
+            border-color: rgba(59, 130, 246, 0.3);
+        }
+
+        .step-type .st-icon {
+            width: 40px;
+            height: 40px;
+            border-radius: 10px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 1.1rem;
+        }
+
+        .step-type .st-name {
+            font-weight: 600;
+            font-size: 0.9rem;
+            color: #f8fafc;
+        }
+
+        .step-type .st-desc {
+            font-size: 0.75rem;
+            color: #94a3b8;
+        }
+
+        .picker-tabs {
+            display: flex;
+            gap: 4px;
+            margin-bottom: 16px;
+        }
+
+        .picker-tabs .ptab {
+            padding: 6px 14px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: .8rem;
+            font-weight: 500;
+            color: #94a3b8;
+            background: #0f172a;
+            border: 1px solid rgba(255, 255, 255, 0.08);
+        }
+
+        .picker-tabs .ptab.active {
+            background: #3b82f6;
+            color: #fff;
+            border-color: #3b82f6;
+        }
+
+        /* ── Editor Panel Styles ─────────── */
+        .ep-title {
+            font-weight: 700;
+            font-size: 1.1rem;
+            color: #f8fafc;
+            margin-bottom: 4px;
+        }
+
+        .ep-subtitle {
+            font-size: 0.8rem;
+            color: #94a3b8;
+            margin-bottom: 20px;
+        }
+
+        .ep-label {
+            font-size: 0.78rem;
+            font-weight: 600;
+            color: #94a3b8;
+            margin-bottom: 6px;
+        }
+
+        .ep-input {
+            width: 100%;
+            background: #0f172a;
+            border: 1.5px solid rgba(255, 255, 255, 0.12);
+            border-radius: 8px;
+            padding: 10px 12px;
+            font-size: 0.9rem;
+            color: #f8fafc;
+            transition: border-color .15s;
+        }
+
+        .ep-input:focus {
+            outline: none;
+            border-color: #3b82f6;
+            box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.2);
+        }
+
+        .ep-textarea {
+            width: 100%;
+            background: #0f172a;
+            border: 1.5px solid rgba(255, 255, 255, 0.12);
+            border-radius: 8px;
+            padding: 12px;
+            font-size: 0.9rem;
+            min-height: 180px;
+            resize: vertical;
+            line-height: 1.6;
+            color: #f8fafc;
+        }
+
+        .ep-textarea:focus {
+            outline: none;
+            border-color: #3b82f6;
+            box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.2);
+        }
+
+        .merge-tag {
+            display: inline-block;
+            padding: 3px 10px;
+            background: rgba(59, 130, 246, 0.15);
+            color: #93c5fd;
+            border-radius: 6px;
+            font-size: 0.75rem;
+            cursor: pointer;
+            font-weight: 500;
+            transition: all .1s;
+            border: 1px solid rgba(59, 130, 246, 0.3);
+        }
+
+        .merge-tag:hover {
+            background: rgba(59, 130, 246, 0.25);
+            color: #bfdbfe;
+        }
+
+        .sender-card {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 10px 14px;
+            background: #0f172a;
+            border: 1.5px solid rgba(255, 255, 255, 0.08);
+            border-radius: 10px;
+            color: #f8fafc;
+        }
+
+        .sender-card .sc-avatar {
+            width: 36px;
+            height: 36px;
+            border-radius: 50%;
+            background: rgba(99, 102, 241, 0.2);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-weight: 700;
+            color: #818cf8;
+            font-size: 0.85rem;
+        }
+
+        .delay-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            padding: 4px 12px;
+            background: rgba(245, 158, 11, 0.2);
+            color: #fbbf24;
+            border-radius: 99px;
+            font-size: 0.75rem;
+            font-weight: 600;
+            border: 1px solid rgba(245, 158, 11, 0.3);
+        }
+
+        .template-strip {
+            width: 100%;
+            max-width: 1200px;
+            background: rgba(15, 23, 42, 0.85);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            border-radius: 12px;
+            padding: 14px;
+            margin-bottom: 20px;
+        }
+
+        .template-strip-head {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 10px;
+        }
+
+        .template-strip-title {
+            font-size: 0.88rem;
+            font-weight: 700;
+            color: #f8fafc;
+        }
+
+        .template-strip-subtitle {
+            font-size: 0.75rem;
+            color: #94a3b8;
+        }
+
+        .template-grid {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 10px;
+        }
+
+        .template-card {
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            background: #090e1a;
+            border-radius: 10px;
+            padding: 10px;
+            display: flex;
+            flex-direction: column;
+        }
+
+        .template-card .template-meta {
+            margin-top: auto;
+        }
+
+        @media (max-width: 1240px) {
+            .template-grid {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+        }
+
+        .template-title {
+            font-weight: 700;
+            font-size: 0.82rem;
+            color: #f8fafc;
+            margin-bottom: 2px;
+        }
+
+        .template-desc {
+            font-size: 0.73rem;
+            color: #94a3b8;
+            margin-bottom: 8px;
+            line-height: 1.4;
+            min-height: 30px;
+        }
+
+        .template-meta {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            margin-bottom: 8px;
+        }
+
+        .template-chip {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            padding: 2px 8px;
+            border-radius: 99px;
+            background: rgba(99, 102, 241, 0.2);
+            color: #a5b4fc;
+            font-size: 0.68rem;
+            font-weight: 700;
+            border: 1px solid rgba(99, 102, 241, 0.3);
+        }
+
+        @media (max-width: 1240px) {
+            .editor-panel {
+                width: 420px;
+            }
+        }
+
+        @media (max-width: 992px) {
+            body {
+                overflow: auto;
+            }
+
+            .main-layout {
+                flex-direction: column;
+                height: auto;
+            }
+
+            .canvas-area {
+                min-height: 58vh;
+                padding-top: 22px;
+            }
+
+            .editor-panel {
+                width: 100%;
+                border-left: none;
+                border-top: 1px solid rgba(255, 255, 255, 0.08);
+            }
+
+            .template-grid {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        @media (max-width: 767px) {
+            .top-bar {
+                height: auto;
+                flex-wrap: wrap;
+                gap: 8px;
+                padding: 10px 12px;
+            }
+
+            .top-bar .campaign-name {
+                width: 160px;
+                font-size: 0.9rem;
+            }
+
+            .tab-pills .tab {
+                padding: 5px 10px;
+                font-size: 0.78rem;
+            }
+
+            .main-layout {
+                flex-direction: column;
+                height: auto;
+            }
+
+            .editor-panel {
+                width: 100% !important;
+                border-left: none;
+                border-top: 1px solid rgba(255, 255, 255, 0.08);
+            }
+
+            .canvas-area {
+                min-height: 50vh;
+                min-width: 0;
+                padding: 12px;
+            }
+
+            body {
+                overflow-x: hidden;
+            }
+
+            .tab-pills .tab,
+            #next-step-btn {
+                white-space: nowrap;
+            }
+
+            .top-bar > div:last-child {
+                flex-wrap: wrap;
+                gap: 8px !important;
+            }
+
+            .canvas-toolbar,
+            .canvas-toolbar > div {
+                flex-wrap: wrap;
+                gap: 8px !important;
+            }
+
+            .canvas-toolbar {
+                padding: 8px 12px;
+            }
+
+            .canvas-toolbar .vr {
+                display: none;
+            }
+        }
+        .subject-counter { font-size: 12px; margin-top: 4px; color: #6b7280; }
+        .subject-counter.good { color: #16a34a; }
+        .subject-counter.warn { color: #d97706; }
+        .subject-counter.bad  { color: #dc2626; }
+            #step-preview-dialog {
+            width: min(720px, calc(100% - 24px));
+            max-height: 90vh;
+            overflow: auto;
+            padding: 24px;
+            border: 1px solid var(--line);
+            border-radius: 12px;
+            background: var(--panel);
+            color: var(--ink-900);
+        }
+        #step-preview-dialog::backdrop { background: rgba(0, 0, 0, 0.65); }
+        .step-preview-header, .step-preview-actions {
+            display: flex; align-items: center; justify-content: space-between; gap: 12px;
+        }
+        .step-preview-header h2 { font-size: 1.25rem; margin: 0; }
+        .step-preview-actions { justify-content: flex-end; margin-top: 16px; }
+        .step-preview-grid {
+            display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px;
+        }
+        #step-preview-dialog fieldset { border: 0; padding: 0; margin: 0 0 16px; min-width: 0; }
+        #step-preview-dialog label { display: block; }
+        .step-preview-summary {
+            display: grid; grid-template-columns: auto 1fr; gap: 6px 16px;
+            overflow-wrap: anywhere; margin-top: 16px;
+        }
+        .step-preview-summary dd { margin: 0; }
+        #step-preview-frame {
+            width: 100%; height: 240px; border: 1px solid var(--line); border-radius: 8px;
+            background: #fff; pointer-events: none;
+        }
+        #step-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+    </style>
+</head>
+<body class="builder-page">
+    <!-- ─── Top Bar ─────────────────────────── -->
+    <div class="top-bar">
+        <div class="d-flex align-items-center gap-3">
+            <a href="/campaigns.html" style="color:#64748b; text-decoration:none; font-size:1.2rem;"><i
+                    class="bi bi-x-lg" aria-hidden="true"></i></a>
+            <i class="bi bi-diagram-3" style="color:#94a3b8;" aria-hidden="true"></i>
+       <input type="text" class="campaign-name" id="campaign-name" value="New Campaign" aria-label="Campaign name">
+
+<div class="campaign-id-wrap" id="campaign-id-wrap" hidden>
+    <span>Campaign ID:</span>
+
+    <span class="campaign-id-value" id="campaign-id-value"></span>
+
+    <button type="button"
+        class="copy-campaign-id-btn"
+        id="copy-campaign-id-btn"
+        aria-label="Copy campaign ID"
+        title="Copy campaign ID">
+
+        <i class="bi bi-clipboard" aria-hidden="true"></i>
+    </button>
+</div>
+
+<button class="status-toggle off" id="status-toggle" data-bs-toggle="tooltip" data-bs-placement="top" title="Campaign is being prepared and has not started." aria-label="Toggle campaign status"></button>
+            <button type="button" class="btn btn-sm p-0" style="color:#94a3b8;" id="settings-icon" aria-label="Campaign settings"><i class="bi bi-gear" aria-hidden="true"></i></button>
+        </div>
+        <div class="d-flex align-items-center gap-3">
+            <div class="tab-pills">
+                <div class="tab active" data-tab="sequence"><i class="bi bi-diagram-3 me-1" aria-hidden="true"></i> Sequence</div>
+                <div class="tab" data-tab="leads"><i class="bi bi-people me-1" aria-hidden="true"></i> Lead list</div>
+                <div class="tab" data-tab="launch"><i class="bi bi-rocket me-1" aria-hidden="true"></i> Launch</div>
+            </div>
+            <button class="btn btn-primary btn-sm px-3 fw-semibold" id="next-step-btn">
+                Next step <i class="bi bi-chevron-right ms-1" aria-hidden="true"></i>
+            </button>
+        </div>
+    </div>
+
+    <!-- â”€â”€â”€ Main Layout â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ -->
+    <div class="app-toast"
+     id="app-toast"
+     role="status"
+     aria-live="polite">
+</div>
+    <!-- ─── Main Layout ─────────────────────── -->
+    <div id="campaign-save-status" role="status" aria-live="polite" aria-atomic="true" class="visually-hidden"></div>
+    <div class="main-layout">
+        <!-- Canvas -->
+        <div class="canvas-area" id="canvas">
+            <!-- Rendered dynamically -->
+        </div>
+
+        <!-- Editor Panel (right side) -->
+        <div class="editor-panel" id="editor-panel">
+            <div id="editor-content">
+                <div class="text-center text-muted py-5">
+                    <i class="bi bi-cursor" style="font-size: 2rem;"></i>
+                    <p class="mt-2 small">Click a step to edit its content</p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ─── Add Step Modal ──────────────────── -->
+    <dialog class="step-picker" id="step-picker" aria-labelledby="step-picker-title">
+        <div class="step-picker-card">
+            <div class="d-flex justify-content-between align-items-center mb-3">
+                <h5 class="mb-0" id="step-picker-title">Add a step</h5>
+                <button class="btn btn-sm" id="close-picker" type="button" aria-label="Close step picker" autofocus style="font-size:1.2rem;color:#94a3b8;"><i
+                        class="bi bi-x-lg"></i></button>
+            </div>
+            <div class="picker-tabs">
+                <div class="ptab active" data-picker="actions" role="button" tabindex="0" aria-pressed="true">Actions</div>
+                <div class="ptab" data-picker="conditions" role="button" tabindex="0" aria-pressed="false">Conditions</div>
+            </div>
+            <div id="picker-actions">
+                <div class="step-type" role="button" tabindex="0" data-type="EMAIL">
+                    <div class="st-icon" style="background:#dbeafe;color:#2563eb;"><i class="bi bi-envelope-fill"></i>
+                    </div>
+                    <div>
+                        <div class="st-name">Email</div>
+                        <div class="st-desc">Send an automated email via Gmail</div>
+                    </div>
+                </div>
+                <div class="step-type" role="button" tabindex="0" data-type="WAIT">
+                    <div class="st-icon" style="background:#fef3c7;color:#d97706;"><i class="bi bi-clock-fill"></i>
+                    </div>
+                    <div>
+                        <div class="st-name">Delay</div>
+                        <div class="st-desc">Wait a specific amount of time</div>
+                    </div>
+                </div>
+                <div class="step-type" role="button" tabindex="0" data-type="LINKEDIN">
+                    <div class="st-icon" style="background:#e0e7ff;color:#4f46e5;"><i class="bi bi-linkedin"></i></div>
+                    <div>
+                        <div class="st-name">LinkedIn</div>
+                        <div class="st-desc">Send connection request or message</div>
+                    </div>
+                </div>
+                <div class="step-type" role="button" tabindex="0" data-type="MANUAL">
+                    <div class="st-icon" style="background:#d1fae5;color:#059669;"><i class="bi bi-hand-index-fill"></i>
+                    </div>
+                    <div>
+                        <div class="st-name">Manual Task</div>
+                        <div class="st-desc">Add a manual action item to your workflow</div>
+                    </div>
+                </div>
+                <div class="step-type" role="button" tabindex="0" data-type="SMS">
+                    <div class="st-icon" style="background:#dcfce7;color:#16a34a;"><i class="bi bi-chat-dots-fill"></i>
+                    </div>
+                    <div>
+                        <div class="st-name">SMS</div>
+                        <div class="st-desc">Send a text message to the lead's phone</div>
+                    </div>
+                </div>
+                <div class="step-type" role="button" tabindex="0" data-type="CALL">
+                    <div class="st-icon" style="background:#ffedd5;color:#ea580c;"><i class="bi bi-telephone-fill"></i>
+                    </div>
+                    <div>
+                        <div class="st-name">Phone Call</div>
+                        <div class="st-desc">Initiate a phone call to the lead</div>
+                    </div>
+                </div>
+            </div>
+            <div id="picker-conditions" style="display:none;">
+                <div class="step-type" role="button" tabindex="0" data-type="CONDITION_OPEN">
+                    <div class="st-icon" style="background:#fce7f3;color:#db2777;"><i
+                            class="bi bi-envelope-open-fill"></i></div>
+                    <div>
+                        <div class="st-name">Opened email</div>
+                        <div class="st-desc">Branch based on whether the lead opened an email</div>
+                    </div>
+                </div>
+                <div class="step-type" role="button" tabindex="0" data-type="CONDITION_REPLY">
+                    <div class="st-icon" style="background:#fce7f3;color:#db2777;"><i class="bi bi-reply-fill"></i>
+                    </div>
+                    <div>
+                        <div class="st-name">Replied to email</div>
+                        <div class="st-desc">Branch based on whether the lead replied</div>
+                    </div>
+                </div>
+                <div class="step-type" role="button" tabindex="0" data-type="CONDITION_CLICK">
+                    <div class="st-icon" style="background:#fce7f3;color:#db2777;"><i class="bi bi-cursor-fill"></i>
+                    </div>
+                    <div>
+                        <div class="st-name">Clicked link</div>
+                        <div class="st-desc">Branch based on whether the lead clicked a link</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </dialog>
+
+    <dialog class="template-library-modal" id="template-library-modal" aria-labelledby="template-library-title">
+        <div class="template-library-card">
+            <div class="d-flex align-items-start justify-content-between gap-3 mb-3">
+                <div>
+                    <h5 id="template-library-title">Saved email templates</h5>
+                    <p class="text-muted small mb-0">Insert a saved template into the current email step, or save the current draft as a new template.</p>
+                </div>
+                <button class="btn btn-sm btn-outline-secondary" id="close-template-library" type="button" aria-label="Close templates" autofocus title="Close templates"><i class="bi bi-x-lg"></i></button>
+            </div>
+            <div id="template-library-content"></div>
+        </div>
+    </dialog>
+
+    <!-- Confirm Delete Email Template Modal -->
+    <dialog class="template-confirm-dialog" id="deleteTemplateModal"
+         aria-labelledby="deleteTemplateModalLabel">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="deleteTemplateModalLabel">
+                        <i class="bi bi-exclamation-triangle-fill text-danger me-2"></i>
+                        Delete Email Template
+                    </h5>
+                    <button type="button" class="btn-close"
+                            data-close-template-confirm aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                    <p class="mb-2">Are you sure you want to delete this template?</p>
+                    <p class="fw-semibold mb-0" id="delete-template-name"></p>
+                    <p class="text-muted small mt-2 mb-0">
+                        This action cannot be undone.
+                    </p>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-outline-secondary"
+                            data-close-template-confirm autofocus>Cancel</button>
+                    <button type="button" class="btn btn-danger"
+                            id="confirm-delete-template">
+                        <i class="bi bi-trash me-1"></i> Delete Template
+                    </button>
+                </div>
+            </div>
+        </div>
+    </dialog>
+
+    <!-- Generic Confirmation Dialog -->
+    <dialog class="template-confirm-dialog" id="confirmActionDialog"
+         aria-labelledby="confirmActionTitle">
+        <form method="dialog" class="modal-dialog modal-dialog-centered">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="confirmActionTitle">
+                        <i class="bi bi-exclamation-triangle-fill text-danger me-2"></i>
+                        Confirm action
+                    </h5>
+                    <button type="submit" value="cancel" class="btn-close" aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                    <p class="mb-0" id="confirmActionMessage"></p>
+                </div>
+                <div class="modal-footer">
+                    <button type="submit" value="cancel" class="btn btn-outline-secondary" autofocus>Cancel</button>
+                    <button type="submit" value="confirm" class="btn btn-danger" id="confirm-action-btn">Confirm</button>
+                </div>
+            </div>
+        </form>
+    </dialog>
+
+    <script type="module" src="./main.js"></script>
+    <!-- Campaign Settings Modal -->
+<div class="modal fade" id="campaignSettingsModal" tabindex="-1" aria-labelledby="campaignSettingsModalLabel" aria-hidden="true">
+  <div class="modal-dialog">
+    <div class="modal-content">
+
+      <div class="modal-header">
+        <h5 class="modal-title" id="campaignSettingsModalLabel">Campaign Settings</h5>
+        <button type="button"
+                class="btn-close"
+                data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+
+      <div class="modal-body">
+
+        <div class="form-check form-switch mb-3">
+          <input class="form-check-input"
+                 type="checkbox"
+                 id="setting-stop-reply"
+                 checked>
+          <label class="form-check-label" for="setting-stop-reply">
+            Stop on Reply
+          </label>
+        </div>
+
+        <div class="form-check form-switch mb-3">
+          <input class="form-check-input"
+                 type="checkbox"
+                 id="setting-track-opens"
+                 checked>
+          <label class="form-check-label" for="setting-track-opens">
+            Track Email Opens
+          </label>
+        </div>
+
+        <div class="form-check form-switch mb-3">
+          <input class="form-check-input"
+                 type="checkbox"
+                 id="setting-track-clicks"
+                 checked>
+          <label class="form-check-label" for="setting-track-clicks">
+            Track Link Clicks
+          </label>
+        </div>
+
+        <div class="mb-3">
+          <label class="form-label" for="setting-daily-limit">
+            Daily Sending Limit
+          </label>
+
+          <input type="number"
+                 class="form-control"
+                 id="setting-daily-limit"
+                 value="100">
+        </div>
+
+      </div>
+
+    </div>
+  </div>
+</div>
+
+<div class="modal fade" id="activationErrorModal" tabindex="-1" aria-labelledby="activationErrorModalLabel" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="activationErrorModalLabel">
+          <i class="bi bi-exclamation-triangle-fill text-danger me-2" aria-hidden="true"></i>
+          Cannot Activate
+        </h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        Cannot activate campaign with no sequence steps.
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal fade" id="activationWarningModal" tabindex="-1" aria-labelledby="activationWarningModalLabel" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="activationWarningModalLabel">
+          <i class="bi bi-exclamation-triangle-fill text-warning me-2" aria-hidden="true"></i>
+          Confirm Activation
+        </h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        You are activating a campaign with 0 leads. Are you sure?
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+        <button type="button" class="btn btn-primary" id="confirm-activation-btn">Yes, activate</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+    <dialog id="step-preview-dialog" aria-labelledby="step-preview-heading">
+        <div class="step-preview-header">
+            <h2 id="step-preview-heading">Preview / Send Test</h2>
+            <button type="button" class="btn btn-sm btn-outline-secondary" id="step-preview-close">Close</button>
+        </div>
+        <p class="small text-muted">Preview a saved email step with fictional sample data. Test messages go only to your verified email and do not enroll leads or update campaign statistics.</p>
+        <p id="step-preview-status" role="status" aria-live="polite"></p>
+        <form id="step-preview-form" hidden>
+            <fieldset id="step-preview-inputs">
+                <legend class="ep-label">Sample lead (leave fields empty to test fallbacks)</legend>
+                <div class="step-preview-grid">
+                    <label class="ep-label">First name<input class="ep-input" id="preview-first-name" value="Alex" maxlength="100"></label>
+                    <label class="ep-label">Last name<input class="ep-input" id="preview-last-name" value="Morgan" maxlength="100"></label>
+                    <label class="ep-label">Company<input class="ep-input" id="preview-company" value="Example Company" maxlength="255"></label>
+                    <label class="ep-label">Sample email<input class="ep-input" id="preview-email" type="email" value="alex@example.test" maxlength="254"></label>
+                </div>
+                <label class="ep-label" for="preview-custom-variables">Custom merge tags (optional JSON object)</label>
+                <textarea class="ep-input" id="preview-custom-variables" rows="2" placeholder='{"icebreaker":"Loved your product"}' maxlength="13000"></textarea>
+                <button type="submit" class="btn btn-outline-primary mt-2" id="step-preview-render">Render preview</button>
+            </fieldset>
+        </form>
+        <section id="step-preview-result" hidden aria-label="Rendered email preview">
+            <dl class="step-preview-summary">
+                <dt>To (test only)</dt><dd id="step-preview-recipient"></dd>
+                <dt>From</dt><dd id="step-preview-sender"></dd>
+                <dt>Subject</dt><dd id="step-preview-subject"></dd>
+            </dl>
+            <iframe id="step-preview-frame" title="Rendered email — external content disabled" sandbox="" referrerpolicy="no-referrer" tabindex="-1"></iframe>
+            <details class="mt-2"><summary>Plain text version</summary><pre id="step-preview-text"></pre></details>
+            <p class="small text-muted">Remote images, scripts and links are disabled in the preview. AI personalization is not run.</p>
+        </section>
+        <div class="step-preview-actions">
+            <button type="button" class="btn btn-primary" id="step-preview-send" disabled>Send test email</button>
+        </div>
+    </dialog>
+
+    <script type="module">
+        import { fetchWithAuth } from './api.js';
+        import { escapeHtml, showAccessibleModal, restoreFocus } from './main.js';
+        import { openStepPreview } from './step-preview.js';
+
+        // ─── STATE ──────────────────────────
+        let campaignId = null;
+        let savedSequenceSteps = [];
+        let savedSenderId = null;
+        let canPreviewSteps = false;
+        let selectedNodeIndex = null;
+        let addInsertIndex = null; // where the "+" was clicked
+        let addBranchTarget = null; // optional { parentIndex, branch }
+        let connectedAccounts = [];
+        let selectedConnectedAccountId = null;
+        let emailTemplates = [];
+        let emailTemplatesLoaded = false;
+        let activeTab = 'sequence';
+        let availableLeads = [];
+        let selectedLeadIds = new Set();
+        let canvasOrientation = localStorage.getItem('leadorbit_canvas_orientation') === 'vertical' ? 'vertical' : 'horizontal';
+        let savedZoom = parseFloat(localStorage.getItem('leadorbit_canvas_zoom'));
+        let canvasZoom = Number.isFinite(savedZoom) && savedZoom >= 0.4 && savedZoom <= 2 ? savedZoom : 1.0;
+
+        function applyZoom(newZoom) {
+            canvasZoom = Math.min(2.0, Math.max(0.4, Math.round(newZoom * 100) / 100));
+            localStorage.setItem('leadorbit_canvas_zoom', canvasZoom.toString());
+            const wrapper = document.getElementById('flow-wrapper');
+            const zoomResetBtn = document.getElementById('btn-zoom-reset');
+            if (wrapper) {
+                wrapper.style.transform = `scale(${canvasZoom})`;
+            }
+            if (zoomResetBtn) {
+                zoomResetBtn.textContent = `${Math.round(canvasZoom * 100)}%`;
+            }
+        }
+
+        // Steps are stored as an array of objects
+        let steps = [
+            // { type: 'EMAIL', subject: '', body: '', delay_minutes: 0, delay_unit: 'minutes' }
+            // { type: 'WAIT', delay_value: 1, delay_unit: 'days' }
+            // { type: 'CONDITION_OPEN', condition_time: '1 day', yes: [], no: [] }
+        ];
+
+        const stepPicker = document.getElementById('step-picker');
+        const templateDialog = document.getElementById('template-library-modal');
+        const deleteTemplateDialog = document.getElementById('deleteTemplateModal');
+        const confirmActionDialog = document.getElementById('confirmActionDialog');
+
+        const params = new URLSearchParams(window.location.search);
+        const editId = params.get('id');
+        // Display Campaign ID
+function updateCampaignIdDisplay() {
+    const wrapper = document.getElementById('campaign-id-wrap');
+    const value = document.getElementById('campaign-id-value');
+
+    if (!wrapper || !value) return;
+
+    if (campaignId) {
+        value.textContent = String(campaignId);
+        wrapper.hidden = false;
+    } else {
+        value.textContent = '';
+        wrapper.hidden = true;
+    }
+}
+
+// Show a transient status message.
+let toastTimer;
+
+function showToast(message, isError = false) {
+    const toast = document.getElementById('app-toast');
+
+    if (!toast) return;
+
+    // Native dialogs render in the top layer, so move the toast into the most
+    // recently opened one to keep it visible instead of dimmed behind the backdrop.
+    const host = [...document.querySelectorAll('dialog[open]')].pop() || document.body;
+    if (toast.parentElement !== host) {
+        host.appendChild(toast);
+        if (host instanceof HTMLDialogElement) {
+            // Do not hide an active toast when its dialog closes early.
+            host.addEventListener('close', () => {
+                if (toast.parentElement === host) document.body.appendChild(toast);
+            }, { once: true });
+        }
+    }
+
+    toast.textContent = message;
+    toast.style.background = isError ? '#7f1d1d' : '#064e3b';
+
+    toast.classList.add('visible');
+
+    clearTimeout(toastTimer);
+
+    toastTimer = setTimeout(() => {
+        toast.classList.remove('visible');
+    }, isError ? 5000 : 2500);
+}
+
+// Promise-based replacement for window.confirm().
+function confirmAction(message, confirmLabel = 'Confirm') {
+    document.getElementById('confirmActionMessage').textContent = message;
+    document.getElementById('confirm-action-btn').textContent = confirmLabel;
+    confirmActionDialog.returnValue = '';
+    confirmActionDialog.showModal();
+    return new Promise(resolve => {
+        confirmActionDialog.addEventListener(
+            'close',
+            () => resolve(confirmActionDialog.returnValue === 'confirm'),
+            { once: true },
+        );
+    });
+}
+
+// Copy Campaign ID
+async function copyCampaignId() {
+    if (!campaignId) return;
+
+    try {
+        await navigator.clipboard.writeText(String(campaignId));
+
+        showToast('Campaign ID copied!');
+    } catch (error) {
+        showToast(
+            'Could not copy Campaign ID. Check clipboard permissions.',
+            true
+        );
+    }
+}
+
+        // ─── ICONS MAP ──────────────────────
+        const ICONS = {
+            EMAIL: { icon: 'bi-envelope-fill', cls: 'email', label: 'Email', meta: 'Send automatic email' },
+            WAIT: { icon: 'bi-clock-fill', cls: 'wait', label: 'Delay', meta: 'Wait before next step' },
+            LINKEDIN: { icon: 'bi-linkedin', cls: 'linkedin', label: 'LinkedIn', meta: 'LinkedIn action' },
+            MANUAL: { icon: 'bi-hand-index-fill', cls: 'manual', label: 'Manual Task', meta: 'Manual action' },
+            SMS: { icon: 'bi-chat-dots-fill', cls: 'sms', label: 'SMS', meta: 'Reminder to send a text' },
+            CALL: { icon: 'bi-telephone-fill', cls: 'call', label: 'Phone Call', meta: 'Call the lead' },
+            CONDITION_OPEN: { icon: 'bi-envelope-open-fill', cls: 'condition', label: 'Opened email', meta: '' },
+            CONDITION_REPLY: { icon: 'bi-reply-fill', cls: 'condition', label: 'Replied', meta: '' },
+            CONDITION_CLICK: { icon: 'bi-cursor-fill', cls: 'condition', label: 'Clicked link', meta: '' },
+        };
+
+        function createEmailStep(subject, body) {
+            return { type: 'EMAIL', subject, body, delay_minutes: 0 };
+        }
+
+        function createWaitStep(delayValue = 1, delayUnit = 'days') {
+            return { type: 'WAIT', delay_value: delayValue, delay_unit: delayUnit };
+        }
+
+        function createLinkedInStep(action = 'CONNECT', description = '') {
+            return { type: 'LINKEDIN', action, description };
+        }
+
+        function createManualStep(description = '') {
+            return { type: 'MANUAL', description };
+        }
+
+        function createSMSStep(body = '') {
+            return { type: 'SMS', body, delay_minutes: 0 };
+        }
+
+        function createCallStep(description = '') {
+            return { type: 'CALL', description, delay_minutes: 0 };
+        }
+
+        // Branch steps point at their condition by array index, so keep those
+        // indexes in sync when steps are inserted or removed above the condition.
+        function shiftBranchParents(fromIndex, delta) {
+            steps.forEach(s => {
+                if (Number.isInteger(s.condition_parent_index) && s.condition_parent_index >= fromIndex) {
+                    s.condition_parent_index += delta;
+                }
+            });
+        }
+
+        function cloneStepList(source) {
+            return source.map(step => ({ ...step }));
+        }
+
+        function summarizeText(text, limit = 56) {
+            if (!text) return '';
+            const value = String(text).trim();
+            if (value.length <= limit) return value;
+            return `${value.slice(0, limit)}...`;
+        }
+
+        async function loadEmailTemplates() {
+            try {
+                const res = await fetchWithAuth('/email-templates/');
+                if (!res.ok) {
+                    throw new Error('Unable to load templates');
+                }
+                emailTemplates = await res.json();
+                emailTemplatesLoaded = true;
+            } catch (error) {
+                console.error(error);
+                emailTemplates = [];
+                emailTemplatesLoaded = true;
+            }
+        }
+
+        function renderTemplateLibrary() {
+            const library = document.getElementById('template-library-content');
+            if (!library) return;
+
+            if (!emailTemplatesLoaded) {
+                library.innerHTML = '<div class="text-center py-5">Loading templates...</div>';
+                return;
+            }
+
+            if (emailTemplates.length === 0) {
+                library.innerHTML = `
+                    <div class="p-4 text-center text-muted">
+                        <p class="mb-2">No saved templates yet.</p>
+                        <p>Create one from the current email step using <strong>Save as Template</strong>.</p>
+                    </div>
+                `;
+                return;
+            }
+
+            library.innerHTML = `
+                <div class="template-list">
+                    ${emailTemplates.map(template => `
+                        <div class="template-item">
+                            <div class="template-item-name">${escapeHtml(template.name)}</div>
+                            <div class="template-item-meta">
+                                ${template.category ? `<span class="badge rounded-pill bg-secondary me-1">${escapeHtml(template.category)}</span>` : ''}
+                                Used ${escapeHtml(template.usage_count || 0)} times
+                            </div>
+                            <div class="template-item-body">${escapeHtml(template.subject)}\n\n${escapeHtml(template.body)}</div>
+                            <div class="d-flex gap-2 mt-2">
+                                <button class="btn btn-sm btn-primary" data-insert-template="${escapeHtml(template.id)}">
+                                    Insert into step
+                                </button>
+                                <button class="btn btn-sm btn-outline-danger" data-delete-template="${escapeHtml(template.id)}">
+                                    <i class="bi bi-trash me-1"></i> Delete
+                                </button>
+                            </div>
+                        </div>
+                    `).join('')}
+                </div>
+            `;
+
+            library.querySelectorAll('[data-insert-template]').forEach(btn => {
+                btn.addEventListener('click', async () => {
+                    const templateId = btn.dataset.insertTemplate;
+                    const template = emailTemplates.find(item => String(item.id) === templateId);
+                    if (!template) return;
+                    closeTemplateLibrary();
+                    applyTemplateToCurrentEmail(template);
+                    document.getElementById('open-template-library-btn')?.focus();
+                    await incrementTemplateUsage(templateId);
+                });
+            });
+
+            library.querySelectorAll('[data-delete-template]').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    const templateId = btn.dataset.deleteTemplate;
+                    const template = emailTemplates.find(item => String(item.id) === templateId);
+                    if (!template) return;
+
+                    const modalElement = document.getElementById('deleteTemplateModal');
+                    const confirmButton = document.getElementById('confirm-delete-template');
+
+                    document.getElementById('delete-template-name').textContent = template.name;
+
+                    confirmButton.onclick = async () => {
+                        confirmButton.disabled = true;
+                        confirmButton.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span> Deleting...';
+
+                        try {
+                            const res = await fetchWithAuth(`/email-templates/${encodeURIComponent(templateId)}/`, {
+                                method: 'DELETE',
+                                timeoutMs: 15000,
+                            });
+
+                            if (!res.ok && res.status !== 204) {
+                                const error = await res.json().catch(() => ({}));
+                                throw new Error(error.detail || 'Failed to delete email template.');
+                            }
+
+                            emailTemplates = emailTemplates.filter(
+                                item => String(item.id) !== templateId
+                            );
+
+                            renderTemplateLibrary();
+                            if (modalElement.open) modalElement.close();
+                            if (templateDialog.open) document.getElementById('close-template-library').focus();
+                        } catch (error) {
+                            console.error('Template deletion failed:', error);
+                            showToast(error.message || 'Could not delete the template. Please try again.', true);
+                        } finally {
+                            confirmButton.disabled = false;
+                            confirmButton.innerHTML = '<i class="bi bi-trash me-1"></i> Delete Template';
+                        }
+                    };
+
+                    modalElement.showModal();
+                });
+            });
+        }
+
+        async function openTemplateLibrary() {
+            renderTemplateLibrary();
+            templateDialog.showModal();
+            if (!emailTemplatesLoaded) {
+                await loadEmailTemplates();
+                if (templateDialog.open) renderTemplateLibrary();
+            }
+        }
+
+        function closeTemplateLibrary() {
+            templateDialog.close();
+        }
+
+        function applyTemplateToCurrentEmail(template) {
+            if (selectedNodeIndex === null || !steps[selectedNodeIndex] || steps[selectedNodeIndex].type !== 'EMAIL') {
+                showToast('Select an email step first.', true);
+                return;
+            }
+            const step = steps[selectedNodeIndex];
+            step.subject = template.subject || '';
+            step.body = template.body || '';
+            renderCanvas();
+            renderEditor();
+        }
+
+        async function saveCurrentStepAsTemplate(step) {
+            if (!step || step.type !== 'EMAIL') {
+                showToast('Please select an email step to save as a template.', true);
+                return;
+            }
+
+            const name = window.prompt('Template name', step.subject ? step.subject.slice(0, 40) : 'New template');
+            if (!name) return;
+
+            const payload = {
+                name: name.trim(),
+                subject: step.subject || '',
+                body: step.body || '',
+                category: 'general',
+            };
+
+            announceSave('Saving email template…');
+            try {
+                const res = await fetchWithAuth('/email-templates/', {
+                    method: 'POST',
+                    body: JSON.stringify(payload),
+                    timeoutMs: 20000,
+                });
+                if (!res.ok) {
+                    const err = await res.json().catch(() => ({}));
+                    throw new Error(err.detail || 'Unable to save template.');
+                }
+                const template = await res.json();
+                emailTemplates.push(template);
+                emailTemplatesLoaded = true;
+                announceSave('Template saved.');
+                showToast('Template saved successfully.');
+            } catch (error) {
+                console.error(error);
+                announceSave('Template could not be saved: ' + (error.message || 'Please retry.'));
+                showToast(error.message || 'Failed to save template.', true);
+            }
+        }
+
+        async function incrementTemplateUsage(templateId) {
+            try {
+                // dataset ids are strings, template ids are numbers
+                const template = emailTemplates.find(item => String(item.id) === String(templateId));
+                if (!template) return;
+                const res = await fetchWithAuth(`/email-templates/${encodeURIComponent(templateId)}/use/`, {
+                    method: 'POST',
+                    timeoutMs: 15000,
+                });
+                if (res.ok) {
+                    const updated = await res.json();
+                    template.usage_count = updated.usage_count;
+                }
+            } catch (error) {
+                console.warn('Could not update template usage count.', error);
+            }
+        }
+
+        const SEQUENCE_TEMPLATES = [
+            {
+                key: 'quick-touch',
+                name: 'Quick Touch',
+                description: 'Fast 3-step intro sequence for warm leads.',
+                eta: '3 days',
+                steps: [
+                    createEmailStep('Quick intro for {{company}}', 'Hi {{firstName}},\n\nSaw your work at {{company}}. Worth a short intro to show how we can help your team save time?\n\nBest,\nYour Name'),
+                    createWaitStep(2, 'days'),
+                    createEmailStep('Following up on the note above', 'Hi {{firstName}},\n\nChecking back in on my previous email. Open to a 10-minute chat this week?\n\nThanks,\nYour Name'),
+                ],
+            },
+            {
+                key: 'classic-outbound',
+                name: 'Classic Outbound',
+                description: '5-step cadence with spaced follow-ups.',
+                eta: '12 days',
+                steps: [
+                    createEmailStep('Idea for {{company}}', 'Hi {{firstName}},\n\nI have a quick idea to improve outreach performance for {{company}}. Should I send details?\n\nBest,\nYour Name'),
+                    createWaitStep(2, 'days'),
+                    createEmailStep('Sharing more context', 'Hi {{firstName}},\n\nFollowing up with more context on the idea. We helped similar teams increase reply rates.\n\nOpen to a quick call?\n\nBest,\nYour Name'),
+                    createWaitStep(4, 'days'),
+                    createEmailStep('Last follow-up', 'Hi {{firstName}},\n\nI will close the loop after this note. If helpful, I can share a short one-page plan for {{company}}.\n\nBest,\nYour Name'),
+                ],
+            },
+            {
+                key: 'email-linkedin',
+                name: 'Email + LinkedIn',
+                description: 'Multi-channel sequence with social touchpoint.',
+                eta: '9 days',
+                steps: [
+                    createEmailStep('Connecting about {{company}}', 'Hi {{firstName}},\n\nWould love to share a practical workflow that could help your team at {{company}}.\n\nBest,\nYour Name'),
+                    createWaitStep(1, 'days'),
+                    createLinkedInStep('CONNECT', 'Send a personalized LinkedIn connect request mentioning the recent email.'),
+                    createWaitStep(2, 'days'),
+                    createEmailStep('Wanted to make this easy', 'Hi {{firstName}},\n\nSent a quick LinkedIn note too. Happy to send a concise overview if useful.\n\nBest,\nYour Name'),
+                    createManualStep('If no response, review profile updates and add a final personalized follow-up.'),
+                ],
+            },
+            {
+                key: 'nurture-loop',
+                name: 'Nurture Loop',
+                description: 'Longer 7-step sequence for colder prospects.',
+                eta: '21 days',
+                steps: [
+                    createEmailStep('Quick question about {{company}}', 'Hi {{firstName}},\n\nCould I share one suggestion that might improve outbound performance at {{company}}?\n\nBest,\nYour Name'),
+                    createWaitStep(3, 'days'),
+                    createEmailStep('Resource for your team', 'Hi {{firstName}},\n\nI put together a short resource that might be relevant for {{company}}. Want me to send it?\n\nBest,\nYour Name'),
+                    createWaitStep(5, 'days'),
+                    createLinkedInStep('MESSAGE', 'Send a short LinkedIn message referencing the shared resource.'),
+                    createWaitStep(7, 'days'),
+                    createManualStep('Mark as nurture complete and hand off to a lighter monthly touch sequence.'),
+                ],
+            },
+        ];
+
+        function setNextButtonLabel() {
+            const btn = document.getElementById('next-step-btn');
+            if (activeTab === 'sequence') {
+                btn.innerHTML = 'Next step <i class="bi bi-chevron-right ms-1"></i>';
+            } else if (activeTab === 'leads') {
+                btn.innerHTML = 'Save leads <i class="bi bi-chevron-right ms-1"></i>';
+            } else {
+                btn.innerHTML = '<i class="bi bi-rocket me-1"></i> Launch campaign';
+            }
+        }
+
+        async function applySequenceTemplate(templateKey, mode = 'replace') {
+            const template = SEQUENCE_TEMPLATES.find(item => item.key === templateKey);
+            if (!template) return;
+
+            const generatedSteps = cloneStepList(template.steps);
+            if (mode === 'replace') {
+                const shouldReplace = steps.length === 0
+                    || await confirmAction(`Replace current steps with "${template.name}" template?`, 'Replace');
+                if (!shouldReplace) return;
+                steps = generatedSteps;
+                selectedNodeIndex = steps.length > 0 ? 0 : null;
+            } else {
+                const insertAt = steps.length;
+                steps = [...steps, ...generatedSteps];
+                selectedNodeIndex = insertAt;
+            }
+
+            renderCanvas();
+            renderEditor();
+        }
+
+        function switchTab(tabName) {
+            activeTab = tabName;
+            document.querySelectorAll('.tab-pills .tab').forEach(t => t.classList.remove('active'));
+            const tabNode = document.querySelector(`.tab-pills .tab[data-tab="${tabName}"]`);
+            if (tabNode) tabNode.classList.add('active');
+
+            if (tabName === 'sequence') {
+                document.getElementById('editor-panel').classList.remove('hidden');
+                renderCanvas();
+                renderEditor();
+            } else if (tabName === 'leads') {
+                document.getElementById('editor-panel').classList.remove('hidden');
+                renderLeadsTab();
+            } else {
+                document.getElementById('editor-panel').classList.add('hidden');
+                renderLaunchTab();
+            }
+
+            setNextButtonLabel();
+        }
+
+        async function loadLeads() {
+            const res = await fetchWithAuth('/leads/');
+            if (!res.ok) throw new Error('Failed to load leads');
+            availableLeads = await res.json();
+        }
+
+        function renderLeadsTab() {
+            const canvas = document.getElementById('canvas');
+            const rows = availableLeads.map(lead => {
+                const checked = selectedLeadIds.has(lead.id) ? 'checked' : '';
+                return `
+                    <tr>
+                        <td><input class="form-check-input lead-select" type="checkbox" value="${escapeHtml(lead.id)}" ${checked}></td>
+                        <td>${escapeHtml(lead.first_name || '')} ${escapeHtml(lead.last_name || '')}</td>
+                        <td>${escapeHtml(lead.email)}</td>
+                        <td>${escapeHtml(lead.phone || '-')}</td>
+                        <td>${escapeHtml(lead.company || '-')}</td>
+                    </tr>
+                `;
+            }).join('');
+
+            canvas.innerHTML = `
+                <div class="flow-node w-100" style="max-width: 960px;">
+                    <div class="d-flex justify-content-between align-items-center mb-3">
+                        <h5 class="mb-0">Select leads for this campaign</h5>
+                        <span id="selected-leads-count" class="text-muted small" role="status" aria-live="polite">${selectedLeadIds.size} selected</span>
+                    </div>
+                    <div class="table-responsive">
+                        <table class="table table-sm align-middle mb-0">
+                            <thead>
+                                <tr>
+                                    <th style="width: 40px;">
+                                        <input id="select-all-leads" class="form-check-input" type="checkbox">
+                                    </th>
+                                    <th>Name</th>
+                                    <th>Email</th>
+                                    <th>Phone</th>
+                                    <th>Company</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+${rows || `
+<tr>
+    <td colspan="5" class="text-muted py-5 text-center">
+        <p class="mb-3">No leads found in your organization.</p>
+        <a href="/leads.html" class="btn btn-primary btn-sm d-inline-flex align-items-center gap-2">
+            <i class="bi bi-upload"></i>
+            <span>Go to Import Leads</span>
+        </a>
+    </td>
+</tr>
+`}
+</tbody>
+
+                        </table>
+                    </div>
+                </div>
+            `;
+
+            const selectAll = document.getElementById('select-all-leads');
+            if (selectAll) {
+                selectAll.checked = availableLeads.length > 0 && selectedLeadIds.size === availableLeads.length;
+                selectAll.addEventListener('change', (e) => {
+                    selectedLeadIds = new Set();
+                    if (e.target.checked) availableLeads.forEach(lead => selectedLeadIds.add(lead.id));
+                    renderLeadsTab();
+                });
+            }
+
+            canvas.querySelectorAll('.lead-select').forEach(input => {
+                input.addEventListener('change', (e) => {
+                    if (e.target.checked) selectedLeadIds.add(e.target.value);
+                    else selectedLeadIds.delete(e.target.value);
+                    document.getElementById('selected-leads-count').textContent = `${selectedLeadIds.size} selected`;
+                });
+            });
+
+            document.getElementById('editor-content').innerHTML = `
+                <div class="p-3">
+                    <h6 class="fw-bold mb-2">Lead targeting</h6>
+                    <p class="text-muted small mb-3">Choose leads to enroll before launching.</p>
+                    <div class="small text-muted">
+                        Total leads: <b>${availableLeads.length}</b><br>
+                        Selected leads: <b>${selectedLeadIds.size}</b>
+                    </div>
+                </div>
+            `;
+        }
+
+        function renderLaunchTab() {
+            const canvas = document.getElementById('canvas');
+            const statusText = document.getElementById('status-toggle').classList.contains('on') ? 'ACTIVE' : 'DRAFT';
+            canvas.innerHTML = `
+                <div class="flow-node w-100" style="max-width: 900px;">
+                    <h4 class="mb-3">Launch campaign</h4>
+                    <p class="text-muted mb-4">Review and launch this campaign now.</p>
+                    <div class="row g-3">
+                        <div class="col-md-4">
+                            <div class="p-3 rounded-3 panel-muted-box">
+                                <div class="text-muted small">Campaign name</div>
+                                <div class="fw-semibold">${escapeHtml(document.getElementById('campaign-name').value || 'Untitled campaign')}</div>
+                            </div>
+                        </div>
+                        <div class="col-md-4">
+                            <div class="p-3 rounded-3 panel-muted-box">
+                                <div class="text-muted small">Steps configured</div>
+                                <div class="fw-semibold">${steps.length}</div>
+                            </div>
+                        </div>
+                        <div class="col-md-4">
+                            <div class="p-3 rounded-3 panel-muted-box">
+                                <div class="text-muted small">Selected leads</div>
+                                <div class="fw-semibold">${selectedLeadIds.size}</div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="alert alert-info mt-4 mb-0">
+                        Current status toggle: <b>${statusText}</b>. Launch will activate the campaign and trigger processing.
+                    </div>
+                </div>
+            `;
+        }
+
+        function rememberSavedSequence(campaign) {
+            savedSequenceSteps = Array.isArray(campaign.steps) ? campaign.steps : [];
+            savedSenderId = campaign.connected_account?.id || null;
+        }
+
+        function previewSelectedEmail(step) {
+            const saved = savedSequenceSteps.find(item =>
+                item.step_order === selectedNodeIndex + 1 && item.channel_type === 'EMAIL'
+            );
+            // A save can recreate SequenceStep IDs. Do not assume a local index
+            // or unsaved draft has the same identity as the stored email.
+            const matches = saved?.id && (saved.template_subject || '') === (step.subject || '') &&
+                (saved.template_body || '') === (step.body || '');
+            openStepPreview({
+                campaignId,
+                stepId: matches ? saved.id : null,
+                senderChanged: (selectedConnectedAccountId || null) !== savedSenderId,
+            });
+        }
+
+        function announceSave(message) {
+            document.getElementById('campaign-save-status').textContent = message;
+        }
+
+        async function saveCampaign() {
+            announceSave('Saving campaign…');
+            try {
+                return await persistCampaign();
+            } catch (error) {
+                announceSave('Campaign could not be saved: ' + (error.message || 'Please retry.'));
+                throw error;
+            }
+        }
+
+        async function persistCampaign() {
+            const name = document.getElementById('campaign-name').value;
+            // const settings = { steps: steps.map((s, i) => ({ ...s, step_order: i + 1 })) };
+            const settings = {
+    steps: steps.map((s, i) => ({ ...s, step_order: i + 1 })),
+
+    stop_on_reply:
+        document.getElementById('setting-stop-reply').checked,
+
+    track_opens:
+        document.getElementById('setting-track-opens').checked,
+
+    track_clicks:
+        document.getElementById('setting-track-clicks').checked,
+
+    daily_limit:
+        parseInt(document.getElementById('setting-daily-limit').value) || 100
+};
+            const isActive = document.getElementById('status-toggle').classList.contains('on');
+            const payload = {
+                name,
+                status: isActive ? 'ACTIVE' : 'DRAFT',
+                settings,
+                steps: settings.steps,
+                connected_account_id: selectedConnectedAccountId || null,
+            };
+
+            let res;
+            if (campaignId) {
+                res = await fetchWithAuth(`/campaigns/${encodeURIComponent(campaignId)}/`, {
+                    method: 'PATCH',
+                    body: JSON.stringify(payload),
+                    timeoutMs: 30000,
+                });
+            } else {
+                res = await fetchWithAuth('/campaigns/', {
+                    method: 'POST',
+                    body: JSON.stringify(payload),
+                    timeoutMs: 30000,
+                });
+            }
+
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                throw new Error(err.detail || 'Failed to save campaign.');
+            }
+
+            const data = await res.json();
+campaignId = data.id;
+            rememberSavedSequence(data);
+
+updateCampaignIdDisplay();
+            announceSave('Campaign saved.');
+
+return data;
+        }
+
+        async function enrollLeads() {
+            if (!campaignId) throw new Error('Save campaign before enrolling leads.');
+            const res = await fetchWithAuth(`/campaigns/${encodeURIComponent(campaignId)}/enroll/`, {
+                method: 'POST',
+                body: JSON.stringify({ lead_ids: Array.from(selectedLeadIds) }),
+                timeoutMs: 60000,
+            });
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                throw new Error(err.error || err.detail || 'Failed to enroll selected leads.');
+            }
+            return res.json();
+        }
+
+        async function launchCampaign() {
+            if (!campaignId) throw new Error('Save campaign before launching.');
+            const res = await fetchWithAuth(`/campaigns/${encodeURIComponent(campaignId)}/launch/`, {
+                method: 'POST',
+                body: JSON.stringify({}),
+                timeoutMs: 120000,
+            });
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                throw new Error(err.error || err.detail || 'Failed to launch campaign.');
+            }
+            return res.json();
+        }
+
+        function conditionTrackingWarningText(stepType) {
+            if (
+                stepType === 'CONDITION_OPEN' &&
+                !document.getElementById('setting-track-opens').checked
+            ) {
+                return 'Open tracking is disabled in Campaign Settings. This condition will not detect opens.';
+            }
+
+            if (
+                stepType === 'CONDITION_CLICK' &&
+                !document.getElementById('setting-track-clicks').checked
+            ) {
+                return 'Click tracking is disabled in Campaign Settings. This condition will not detect clicks.';
+            }
+
+            return '';
+        }
+
+        function conditionTrackingWarningHtml(stepType) {
+            const warning = conditionTrackingWarningText(stepType);
+            if (!warning) return '';
+
+            return `<div class="alert alert-warning small py-2 px-2 mt-2 mb-0" role="alert">
+                <i class="bi bi-exclamation-triangle-fill me-1"></i>${warning}
+            </div>`;
+        }
+
+        // ─── RENDER CANVAS ──────────────────
+        function renderCanvas() {
+            const canvas = document.getElementById('canvas');
+            let html = '';
+
+            // Canvas Toolbar with Orientation Toggle and Zoom Controls (n8n Style)
+            html += `<div class="canvas-toolbar">
+                <div class="d-flex align-items-center gap-2">
+                    <i class="bi bi-diagram-3-fill text-primary"></i>
+                    <span class="fw-bold text-dark small">Sequence Flowchart</span>
+                    <span class="badge bg-light text-secondary border ms-1">${steps.length} steps</span>
+                </div>
+                <div class="d-flex align-items-center gap-3">
+                    <div class="d-flex align-items-center gap-2">
+                        <span class="text-muted extra-small me-1">Flow Direction:</span>
+                        <div class="btn-group btn-group-sm" role="group" aria-label="Layout orientation">
+                            <button type="button" class="btn btn-sm ${canvasOrientation === 'horizontal' ? 'btn-primary active' : 'btn-outline-secondary'}" id="toggle-horizontal" title="Horizontal Left-to-Right Flow">
+                                <i class="bi bi-arrow-right me-1"></i> Horizontal
+                            </button>
+                            <button type="button" class="btn btn-sm ${canvasOrientation === 'vertical' ? 'btn-primary active' : 'btn-outline-secondary'}" id="toggle-vertical" title="Vertical Top-to-Bottom Flow">
+                                <i class="bi bi-arrow-down me-1"></i> Vertical
+                            </button>
+                        </div>
+                    </div>
+                    <div class="vr" style="height: 18px; align-self: center;"></div>
+                    <div class="d-flex align-items-center gap-2">
+                        <span class="text-muted extra-small me-1">Zoom:</span>
+                        <div class="btn-group btn-group-sm" role="group" aria-label="Zoom controls">
+                            <button type="button" class="btn btn-sm btn-outline-secondary" id="btn-zoom-out" title="Zoom Out (-)">
+                                <i class="bi bi-dash-lg"></i>
+                            </button>
+                            <button type="button" class="btn btn-sm btn-light border fw-semibold px-2" id="btn-zoom-reset" title="Reset Zoom (100%)">
+                                ${Math.round(canvasZoom * 100)}%
+                            </button>
+                            <button type="button" class="btn btn-sm btn-outline-secondary" id="btn-zoom-in" title="Zoom In (+)">
+                                <i class="bi bi-plus-lg"></i>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>`;
+
+            const templateCards = SEQUENCE_TEMPLATES.map(template => `
+                <div class="template-card">
+                    <div class="template-title">${template.name}</div>
+                    <div class="template-desc">${template.description}</div>
+                    <div class="template-meta">
+                        <span class="template-chip"><i class="bi bi-diagram-3"></i> ${template.steps.length} steps</span>
+                        <span class="template-chip"><i class="bi bi-clock-history"></i> ${template.eta}</span>
+                    </div>
+                    <div class="d-flex gap-2">
+                        <button class="btn btn-sm btn-primary flex-grow-1" data-template-apply="${template.key}">
+                            Use
+                        </button>
+                        <button class="btn btn-sm btn-outline-secondary" data-template-append="${template.key}">
+                            Append
+                        </button>
+                    </div>
+                </div>
+            `).join('');
+
+            html += `<div class="template-strip">
+                <div class="template-strip-head">
+                    <div>
+                        <div class="template-strip-title">Quick-start sequence templates</div>
+                        <div class="template-strip-subtitle">Use a ready flow, or append one to expand your campaign.</div>
+                    </div>
+                </div>
+                <div class="template-grid">${templateCards}</div>
+            </div>`;
+
+            // Sequence Viewport & Flow Wrapper
+            html += `<div class="sequence-viewport" id="sequence-viewport">
+                <div class="sequence-flow-wrapper ${canvasOrientation}" id="flow-wrapper" style="transform: scale(${canvasZoom}); transform-origin: top left;">`;
+
+            // Sequence start node
+            html += `<div class="flow-node start-node" style="text-align:center;">
+                <div class="node-port output-port"></div>
+                <div class="d-flex align-items-center gap-2 justify-content-center">
+                    <i class="bi bi-flag-fill text-primary"></i>
+                    <span class="node-label">Sequence start</span>
+                </div>
+            </div>`;
+
+            steps.forEach((step, i) => {
+                // Connector + add button
+                html += `<div class="connector">
+                    <div class="connector-line"></div>
+                    <button class="add-btn" data-insert="${i}" title="Add step here">
+                        <i class="bi bi-plus"></i>
+                    </button>
+                    <div class="connector-line"></div>
+                </div>`;
+
+                if (step.type.startsWith('CONDITION_')) {
+                    // Condition node with branching
+                    const info = Object.hasOwn(ICONS, step.type) ? ICONS[step.type] : ICONS.EMAIL;
+                    const condLabel = step.type === 'CONDITION_OPEN' ? 'Opened email' :
+                        step.type === 'CONDITION_REPLY' ? 'Replied to email' : 'Clicked link';
+                    const timeLabel = step.condition_time || '1 day';
+
+                    html += `<div class="flow-node ${selectedNodeIndex === i ? 'selected' : ''}" data-index="${i}">
+                        <div class="node-port input-port"></div>
+                        <div class="node-port output-port"></div>
+                        <div class="d-flex align-items-center gap-3">
+                            <div class="node-icon ${info.cls}"><i class="bi ${info.icon}"></i></div>
+                            <div class="flex-grow-1">
+                                <div class="node-label">${condLabel} within ${escapeHtml(timeLabel)}</div>
+                                ${conditionTrackingWarningHtml(step.type)}
+                            </div>
+                            <button class="btn btn-sm text-secondary p-0 ms-1" data-delete="${i}" title="Delete step"><i class="bi bi-x-lg"></i></button>
+                        </div>
+                    </div>`;
+
+                    // Yes/No branches
+                    html += `<div class="connector"><div class="connector-line"></div></div>`;
+                    html += `<div class="branch-container">
+                        <div class="branch-column">
+                            <div class="branch-label yes">Yes</div>
+                            <button class="add-btn" data-branch-parent="${i}" data-branch="yes"><i class="bi bi-plus"></i></button>
+                        </div>
+                        <div class="branch-column">
+                            <div class="branch-label no">No</div>
+                            <button class="add-btn" data-branch-parent="${i}" data-branch="no"><i class="bi bi-plus"></i></button>
+                        </div>
+                    </div>`;
+                } else {
+                    // Regular node
+                    const info = Object.hasOwn(ICONS, step.type) ? ICONS[step.type] : ICONS.EMAIL;
+                    let delayText = '';
+                    if (step.type === 'WAIT') {
+                        delayText = `Wait ${step.delay_value || 1} ${step.delay_unit || 'day(s)'}`;
+                    }
+                    let meta = step.type === 'EMAIL'
+                        ? String(step.subject || '').substring(0, 40)
+                        : (step.type === 'WAIT' ? delayText : info.meta);
+
+                    if (step.type === 'LINKEDIN') {
+                        const action = String(step.action || 'CONNECT');
+                        const detail = summarizeText(step.description || '', 36);
+                        meta = detail ? `${action}: ${detail}` : `LinkedIn ${action.toLowerCase()} action`;
+                    }
+
+                    if (step.type === 'MANUAL') {
+                        meta = step.description ? summarizeText(step.description, 42) : 'Manual follow-up task';
+                    }
+
+                    if (step.type === 'SMS') {
+                        meta = step.body ? summarizeText(step.body, 42) : 'Text message to lead';
+                    }
+
+                    if (step.type === 'CALL') {
+                        meta = step.description ? summarizeText(step.description, 42) : 'Phone call to lead';
+                    }
+
+                    const branchMeta = step.condition_branch === 'yes'
+                        ? '<span class="badge rounded-pill text-bg-success me-1">Yes path</span>'
+                        : (step.condition_branch === 'no'
+                            ? '<span class="badge rounded-pill text-bg-danger me-1">No path</span>'
+                            : '');
+
+                    html += `<div class="flow-node ${selectedNodeIndex === i ? 'selected' : ''}" data-index="${i}">
+                        <div class="node-port input-port"></div>
+                        <div class="node-port output-port"></div>
+                        <div class="d-flex align-items-center gap-3">
+                            <div class="node-icon ${info.cls}"><i class="bi ${info.icon}"></i></div>
+                            <div class="flex-grow-1">
+                                <div class="node-label">${info.label}</div>
+                                <div class="node-meta">${branchMeta}${step.type === 'EMAIL' && !meta ? '<span class="node-error">Content required</span>' : escapeHtml(meta)}</div>
+                            </div>
+                            <button class="btn btn-sm text-secondary p-0 ms-1" data-delete="${i}" title="Delete step"><i class="bi bi-x-lg"></i></button>
+                        </div>
+                    </div>`;
+                }
+            });
+
+            // Final add button
+            html += `<div class="connector">
+                <div class="connector-line"></div>
+                <button class="add-btn" data-insert="${steps.length}" title="Add step">
+                    <i class="bi bi-plus"></i>
+                </button>
+                <div class="connector-line"></div>
+            </div>`;
+
+            html += `</div></div>`; // End sequence-flow-wrapper and sequence-viewport
+
+            canvas.innerHTML = html;
+
+            const toggleH = document.getElementById('toggle-horizontal');
+            const toggleV = document.getElementById('toggle-vertical');
+            if (toggleH) {
+                toggleH.addEventListener('click', () => {
+                    canvasOrientation = 'horizontal';
+                    localStorage.setItem('leadorbit_canvas_orientation', 'horizontal');
+                    renderCanvas();
+                });
+            }
+            if (toggleV) {
+                toggleV.addEventListener('click', () => {
+                    canvasOrientation = 'vertical';
+                    localStorage.setItem('leadorbit_canvas_orientation', 'vertical');
+                    renderCanvas();
+                });
+            }
+
+            const zoomInBtn = document.getElementById('btn-zoom-in');
+            const zoomOutBtn = document.getElementById('btn-zoom-out');
+            const zoomResetBtn = document.getElementById('btn-zoom-reset');
+            const viewport = document.getElementById('sequence-viewport');
+
+            if (zoomInBtn) zoomInBtn.addEventListener('click', () => applyZoom(canvasZoom + 0.15));
+            if (zoomOutBtn) zoomOutBtn.addEventListener('click', () => applyZoom(canvasZoom - 0.15));
+            if (zoomResetBtn) zoomResetBtn.addEventListener('click', () => applyZoom(1.0));
+
+            if (viewport) {
+                viewport.addEventListener('wheel', (e) => {
+                    if (e.ctrlKey || e.metaKey) {
+                        e.preventDefault();
+                        const delta = e.deltaY < 0 ? 0.08 : -0.08;
+                        applyZoom(canvasZoom + delta);
+                    }
+                }, { passive: false });
+            }
+
+            canvas.querySelectorAll('[data-template-apply]').forEach(btn => {
+                btn.addEventListener('click', async () => {
+                    await applySequenceTemplate(btn.dataset.templateApply, 'replace');
+                });
+            });
+
+            canvas.querySelectorAll('[data-template-append]').forEach(btn => {
+                btn.addEventListener('click', async () => {
+                    await applySequenceTemplate(btn.dataset.templateAppend, 'append');
+                });
+            });
+
+            // Attach click listeners
+            canvas.querySelectorAll('.flow-node[data-index]').forEach(node => {
+                node.addEventListener('click', (e) => {
+                    if (e.target.closest('[data-delete]')) return;
+                    selectedNodeIndex = parseInt(node.dataset.index);
+                    renderCanvas();
+                    renderEditor();
+                });
+            });
+
+            canvas.querySelectorAll('.add-btn[data-insert]').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    addInsertIndex = parseInt(btn.dataset.insert);
+                    addBranchTarget = null;
+                    document.querySelectorAll('.picker-tabs .ptab').forEach(t => {
+                        t.classList.remove('active');
+                        t.setAttribute('aria-pressed', 'false');
+                    });
+                    document.querySelector('.picker-tabs .ptab[data-picker="actions"]').classList.add('active');
+                    document.querySelector('.picker-tabs .ptab[data-picker="actions"]').setAttribute('aria-pressed', 'true');
+                    document.getElementById('picker-actions').style.display = '';
+                    document.getElementById('picker-conditions').style.display = 'none';
+                    stepPicker.showModal();
+                });
+            });
+
+            canvas.querySelectorAll('.add-btn[data-branch-parent]').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    const parentIndex = parseInt(btn.dataset.branchParent);
+                    const branch = btn.dataset.branch;
+                    addInsertIndex = parentIndex + 1;
+                    addBranchTarget = { parentIndex, branch };
+                    document.querySelectorAll('.picker-tabs .ptab').forEach(t => {
+                        t.classList.remove('active');
+                        t.setAttribute('aria-pressed', 'false');
+                    });
+                    document.querySelector('.picker-tabs .ptab[data-picker="actions"]').classList.add('active');
+                    document.querySelector('.picker-tabs .ptab[data-picker="actions"]').setAttribute('aria-pressed', 'true');
+                    document.getElementById('picker-actions').style.display = '';
+                    document.getElementById('picker-conditions').style.display = 'none';
+                    stepPicker.showModal();
+                });
+            });
+
+            canvas.querySelectorAll('[data-delete]').forEach(btn => {
+                btn.addEventListener('click', async (e) => {
+                    e.stopPropagation();
+                    const idx = parseInt(btn.dataset.delete);
+                    if (await confirmAction('Delete this step?', 'Delete')) {
+                        steps.splice(idx, 1);
+                        // Branch steps of a deleted condition become regular steps.
+                        steps.forEach(s => {
+                            if (s.condition_parent_index === idx) {
+                                delete s.condition_branch;
+                                delete s.condition_parent_index;
+                            }
+                        });
+                        shiftBranchParents(idx + 1, -1);
+                        if (selectedNodeIndex === idx) selectedNodeIndex = null;
+                        else if (selectedNodeIndex > idx) selectedNodeIndex--;
+                        renderCanvas();
+                        renderEditor();
+                    }
+                });
+            });
+        }
+
+        // ─── RENDER EDITOR PANEL ────────────
+        function renderEditor() {
+            const panel = document.getElementById('editor-content');
+
+            if (selectedNodeIndex === null || !steps[selectedNodeIndex]) {
+                panel.innerHTML = `<div class="text-center text-muted py-5">
+                    <i class="bi bi-cursor" style="font-size: 2rem;"></i>
+                    <p class="mt-2 small">Click a step to edit its content</p>
+                </div>`;
+                return;
+            }
+
+            const step = steps[selectedNodeIndex];
+
+            if (step.type === 'EMAIL') {
+                renderEmailEditor(panel, step);
+            } else if (step.type === 'WAIT') {
+                renderWaitEditor(panel, step);
+            } else if (step.type === 'LINKEDIN') {
+                renderLinkedInEditor(panel, step);
+            } else if (step.type === 'SMS') {
+                renderSMSEditor(panel, step);
+            } else if (step.type === 'CALL') {
+                renderCallEditor(panel, step);
+            } else if (step.type.startsWith('CONDITION_')) {
+                renderConditionEditor(panel, step);
+            } else {
+                renderManualEditor(panel, step);
+            }
+        }
+
+        function renderEmailEditor(panel, step) {
+            // Build sender dropdown
+            let senderHtml = '';
+            if (connectedAccounts.length > 0) {
+                if (!selectedConnectedAccountId) {
+                    selectedConnectedAccountId = connectedAccounts[0].id;
+                }
+                const options = connectedAccounts.map(account => `
+                    <option value="${escapeHtml(account.id)}" ${selectedConnectedAccountId === account.id ? 'selected' : ''}>
+                        ${escapeHtml(account.email)} (${escapeHtml(account.provider)})
+                    </option>
+                `).join('');
+                senderHtml = `
+                    <div class="mb-3">
+                        <div class="ep-label">Sender for email steps</div>
+                        <select id="sender-account-select" class="ep-input">${options}</select>
+                    </div>`;
+            } else {
+                senderHtml = `
+                    <div class="mb-3">
+                        <div class="ep-label">Sender for email steps</div>
+                        <a href="/settings.html" class="btn btn-outline-secondary btn-sm">
+                            <i class="bi bi-google me-1"></i> Connect a Google account first
+                        </a>
+                    </div>`;
+            }
+
+            panel.innerHTML = `
+                <div class="d-flex align-items-center justify-content-between mb-1">
+                    <div class="d-flex align-items-center gap-2">
+                        <div class="node-icon email"><i class="bi bi-envelope-fill"></i></div>
+                        <div>
+                            <div class="ep-title">Email</div>
+                            <div class="ep-subtitle">Send automatic email</div>
+                        </div>
+                    </div>
+                </div>
+                ${senderHtml}
+                <div class="mb-3">
+                    <div class="d-flex justify-content-between align-items-center">
+                        <div class="ep-label">Content</div>
+                        <div class="d-flex gap-2">
+                            <button class="btn btn-sm btn-outline-secondary" id="open-template-library-btn"><i class="bi bi-card-text me-1"></i> Templates</button>
+                            <button class="btn btn-sm btn-outline-secondary" id="save-template-btn"><i class="bi bi-save me-1"></i> Save as Template</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="mb-3">
+                    <div class="ep-label">Insert Tag</div>
+                        <select class="ep-input" id="merge-tag-select">
+                            <option value="">Select a merge tag</option>
+                            <option value="{{firstName}}">{{firstName}}</option>
+                            <option value="{{lastName}}">{{lastName}}</option>
+                            <option value="{{email}}">{{email}}</option>
+                            <option value="{{company}}">{{company}}</option>
+                            <option value="{{icebreaker}}">{{icebreaker}}</option>
+                        </select>
+                </div>
+                <div class="mb-3">
+                    <div class="ep-label">Subject <span class="text-muted fw-normal">&middot; Add Cc</span></div>
+                    <input type="text" class="ep-input" id="ep-subject" placeholder="Subject" value="${escapeHtml(step.subject || '')}">
+                    <div class="subject-counter" id="ep-subject-counter" aria-live="polite"></div>
+                </div>
+                <div class="mb-3">
+                    <div class="ep-label">Body</div>
+                    <textarea class="ep-textarea" id="ep-body" placeholder="Write your email content...">${escapeHtml(step.body || '')}</textarea>
+                </div>
+                ${canPreviewSteps ? '<button type="button" class="btn btn-outline-primary w-100 mb-3" id="open-step-preview">Preview / Send Test</button>' : ''}
+                <div class="mb-3">
+                    <div class="ep-label">Merge Tags</div>
+                    <div class="d-flex flex-wrap gap-2">
+                        <span class="merge-tag" data-tag="{{firstName}}">{{firstName}}</span>
+                        <span class="merge-tag" data-tag="{{lastName}}">{{lastName}}</span>
+                        <span class="merge-tag" data-tag="{{email}}">{{email}}</span>
+                        <span class="merge-tag" data-tag="{{company}}">{{company}}</span>
+                        <span class="merge-tag" data-tag="{{icebreaker}}"><i class="bi bi-stars me-1"></i>{{icebreaker}}</span>
+                    </div>
+                </div>
+            `;
+
+            // Bind inputs
+            const updateSubjectCounter = () => {
+                const input = document.getElementById('ep-subject');
+                const counter = document.getElementById('ep-subject-counter');
+                if (!input || !counter) return;
+                const n = input.value.length;
+                let cls = 'good', msg = 'Good length';
+                if (n === 0) { cls = ''; msg = 'Aim for 30\u201360 characters'; }
+                else if (n < 30) { cls = 'warn'; msg = 'Too short, aim for 30\u201360'; }
+                else if (n > 60) { cls = n > 80 ? 'bad' : 'warn'; msg = 'Too long, aim for 30\u201360'; }
+                counter.textContent = n + ' characters \u00b7 ' + msg;
+                counter.className = 'subject-counter ' + cls;
+            };
+            document.getElementById('ep-subject').addEventListener('input', (e) => { step.subject = e.target.value; updateSubjectCounter(); });
+            updateSubjectCounter();
+            document.getElementById('ep-body').addEventListener('input', (e) => { step.body = e.target.value; });
+
+            let activeEditor = document.getElementById('ep-body');
+
+            document.getElementById('ep-subject').addEventListener('focus', () => {
+                activeEditor = document.getElementById('ep-subject');
+            });
+
+            document.getElementById('ep-body').addEventListener('focus', () => {
+                activeEditor = document.getElementById('ep-body');
+            });
+
+
+
+            const mergeSelect = document.getElementById('merge-tag-select');
+
+            mergeSelect.addEventListener('change', (e) => {
+                const tagText = e.target.value;
+                if (!tagText) return;
+
+            const body = activeEditor;
+
+            const start = body.selectionStart;
+            const end = body.selectionEnd;
+
+            body.value =
+                body.value.substring(0, start) +
+                tagText +
+                body.value.substring(end);
+
+            if (body.id === 'ep-subject') {
+                step.subject = body.value;
+                updateSubjectCounter();
+            } else {
+                step.body = body.value;
+            }
+
+            body.focus();
+            body.selectionStart = body.selectionEnd =
+                start + tagText.length;
+
+            mergeSelect.value = '';
+        });
+            const senderSelect = document.getElementById('sender-account-select');
+            if (senderSelect) {
+                senderSelect.addEventListener('change', (e) => {
+                    selectedConnectedAccountId = e.target.value;
+                });
+            }
+
+            // Merge tags
+            panel.querySelectorAll('.merge-tag').forEach(tag => {
+                tag.addEventListener('click', () => {
+                    const textarea = document.getElementById('ep-body');
+                    const pos = textarea.selectionStart;
+                    const text = textarea.value;
+                    const tagText = tag.dataset.tag;
+                    textarea.value = text.substring(0, pos) + tagText + text.substring(pos);
+                    step.body = textarea.value;
+                    textarea.focus();
+                    textarea.selectionStart = textarea.selectionEnd = pos + tagText.length;
+                });
+            });
+
+            document.getElementById('open-template-library-btn').addEventListener('click', openTemplateLibrary);
+            document.getElementById('save-template-btn').addEventListener('click', () => saveCurrentStepAsTemplate(step));
+            document.getElementById('open-step-preview')?.addEventListener('click', () => previewSelectedEmail(step));
+
+            // AI Generate button
+        }
+
+        function renderWaitEditor(panel, step) {
+            panel.innerHTML = `
+                <div class="d-flex align-items-center gap-2 mb-3">
+                    <div class="node-icon wait"><i class="bi bi-clock-fill"></i></div>
+                    <div>
+                        <div class="ep-title">Delay</div>
+                        <div class="ep-subtitle">Wait before the next step</div>
+                    </div>
+                </div>
+                <div class="mb-3">
+                    <div class="ep-label">Wait duration</div>
+                    <div class="d-flex gap-2">
+                        <input type="number" class="ep-input" id="ep-delay-val" value="${escapeHtml(step.delay_value || 1)}" min="1" style="width:100px;">
+                        <select class="ep-input" id="ep-delay-unit" style="width:150px;">
+                            <option value="minutes" ${step.delay_unit === 'minutes' ? 'selected' : ''}>Minutes</option>
+                            <option value="hours" ${step.delay_unit === 'hours' ? 'selected' : ''}>Hours</option>
+                            <option value="days" ${(step.delay_unit === 'days' || !step.delay_unit) ? 'selected' : ''}>Days</option>
+                        </select>
+                    </div>
+                </div>
+            `;
+            document.getElementById('ep-delay-val').addEventListener('input', e => { step.delay_value = parseInt(e.target.value) || 1; renderCanvas(); });
+            document.getElementById('ep-delay-unit').addEventListener('change', e => { step.delay_unit = e.target.value; renderCanvas(); });
+        }
+
+        function renderConditionEditor(panel, step) {
+            const condName = step.type === 'CONDITION_OPEN' ? 'Opened email' :
+                step.type === 'CONDITION_REPLY' ? 'Replied to email' : 'Clicked link';
+            const trackingWarning = conditionTrackingWarningHtml(step.type);
+            panel.innerHTML = `
+                <div class="d-flex align-items-center gap-2 mb-3">
+                    <div class="node-icon condition"><i class="bi bi-signpost-split-fill"></i></div>
+                    <div>
+                        <div class="ep-title">${condName}</div>
+                        <div class="ep-subtitle">Branches based on lead behavior</div>
+                    </div>
+                </div>
+                ${trackingWarning}
+                <div class="mb-3">
+                    <div class="ep-label">Check within</div>
+                    <select class="ep-input" id="ep-cond-time">
+                        <option value="1 day" ${step.condition_time === '1 day' ? 'selected' : ''}>1 Day</option>
+                        <option value="2 days" ${step.condition_time === '2 days' ? 'selected' : ''}>2 Days</option>
+                        <option value="3 days" ${step.condition_time === '3 days' ? 'selected' : ''}>3 Days</option>
+                        <option value="1 week" ${step.condition_time === '1 week' ? 'selected' : ''}>1 Week</option>
+                    </select>
+                </div>
+                <div class="alert alert-info small"><i class="bi bi-info-circle me-1"></i> If the condition is met, the lead follows the <b>Yes</b> branch. Otherwise, they follow the <b>No</b> branch.</div>
+            `;
+            document.getElementById('ep-cond-time').addEventListener('change', e => { step.condition_time = e.target.value; renderCanvas(); });
+        }
+
+        function renderLinkedInEditor(panel, step) {
+            panel.innerHTML = `
+                <div class="d-flex align-items-center gap-2 mb-3">
+                    <div class="node-icon linkedin"><i class="bi bi-linkedin"></i></div>
+                    <div>
+                        <div class="ep-title">LinkedIn Action</div>
+                        <div class="ep-subtitle">Add social touches into your outreach sequence</div>
+                    </div>
+                </div>
+                <div class="mb-3">
+                    <div class="ep-label">Action type</div>
+                    <select class="ep-input" id="ep-linkedin-action">
+                        <option value="CONNECT" ${(step.action === 'CONNECT' || !step.action) ? 'selected' : ''}>Send connection request</option>
+                        <option value="MESSAGE" ${step.action === 'MESSAGE' ? 'selected' : ''}>Send LinkedIn message</option>
+                        <option value="PROFILE_VIEW" ${step.action === 'PROFILE_VIEW' ? 'selected' : ''}>View profile manually</option>
+                    </select>
+                </div>
+                <div class="mb-3">
+                    <div class="ep-label">Action notes</div>
+                    <textarea class="ep-textarea" id="ep-linkedin-desc" placeholder="e.g. Mention your previous email and ask if they are the right contact..." style="min-height:120px;">${escapeHtml(step.description || '')}</textarea>
+                </div>
+                <div class="alert alert-light border small mb-0">
+                    This step currently logs workflow progression. Use notes to guide your action style.
+                </div>
+            `;
+            document.getElementById('ep-linkedin-action').addEventListener('change', e => {
+                step.action = e.target.value;
+                renderCanvas();
+            });
+            document.getElementById('ep-linkedin-desc').addEventListener('input', e => {
+                step.description = e.target.value;
+                renderCanvas();
+            });
+        }
+
+        function renderManualEditor(panel, step) {
+            panel.innerHTML = `
+                <div class="d-flex align-items-center gap-2 mb-3">
+                    <div class="node-icon manual"><i class="bi bi-hand-index-fill"></i></div>
+                    <div>
+                        <div class="ep-title">Manual Task</div>
+                        <div class="ep-subtitle">A reminder for you to perform a specific action</div>
+                    </div>
+                </div>
+                <div class="mb-3">
+                    <div class="ep-label">Task description</div>
+                    <textarea class="ep-textarea" id="ep-manual-desc" placeholder="e.g. Research the lead's company on LinkedIn..." style="min-height:100px;">${escapeHtml(step.description || '')}</textarea>
+                </div>
+            `;
+            document.getElementById('ep-manual-desc').addEventListener('input', e => {
+                step.description = e.target.value;
+                renderCanvas();
+            });
+        }
+
+
+        function renderSMSEditor(panel, step) {
+            const charCount = (step.body || '').length;
+            const segments = Math.ceil(charCount / 160) || 1;
+            panel.innerHTML = `
+                <div class="d-flex align-items-center gap-2 mb-3">
+                    <div class="node-icon sms"><i class="bi bi-chat-dots-fill"></i></div>
+                    <div>
+                        <div class="ep-title">SMS Message</div>
+                        <div class="ep-subtitle">Send a text message to the lead's phone</div>
+                    </div>
+                </div>
+                <div class="mb-3">
+                    <div class="ep-label">Message body</div>
+                    <textarea class="ep-textarea" id="ep-sms-body" placeholder="Hi {{firstName}}, just wanted to follow up on..." style="min-height:120px;">${escapeHtml(step.body || '')}</textarea>
+                    <div class="d-flex justify-content-between mt-1">
+                        <small class="text-muted" id="sms-char-count">${charCount} chars &middot; ${segments} segment${segments !== 1 ? 's' : ''}</small>
+                        <small class="text-muted">160 chars = 1 SMS segment</small>
+                    </div>
+                </div>
+                <div class="mb-3">
+                    <div class="ep-label">Merge Tags</div>
+                    <div class="d-flex flex-wrap gap-2">
+                        <span class="merge-tag" data-tag="{{firstName}}">{{firstName}}</span>
+                        <span class="merge-tag" data-tag="{{lastName}}">{{lastName}}</span>
+                        <span class="merge-tag" data-tag="{{company}}">{{company}}</span>
+                    </div>
+                </div>
+                <div class="alert alert-light border small mb-0">
+                    <i class="bi bi-info-circle me-1"></i> LeadOrbit does not send texts. This step is a reminder to message the lead yourself; the sequence moves on automatically.
+                </div>
+            `;
+            const bodyEl = document.getElementById('ep-sms-body');
+            bodyEl.addEventListener('input', e => {
+                step.body = e.target.value;
+                const len = e.target.value.length;
+                const segs = Math.ceil(len / 160) || 1;
+                document.getElementById('sms-char-count').textContent = len + ' chars \u00b7 ' + segs + ' segment' + (segs !== 1 ? 's' : '');
+                renderCanvas();
+            });
+            panel.querySelectorAll('.merge-tag').forEach(tag => {
+                tag.addEventListener('click', () => {
+                    const pos = bodyEl.selectionStart;
+                    const val = bodyEl.value;
+                    bodyEl.value = val.slice(0, pos) + tag.dataset.tag + val.slice(pos);
+                    step.body = bodyEl.value;
+                    bodyEl.focus();
+                    bodyEl.selectionStart = bodyEl.selectionEnd = pos + tag.dataset.tag.length;
+                    const len = bodyEl.value.length;
+                    const segs = Math.ceil(len / 160) || 1;
+                    document.getElementById('sms-char-count').textContent = len + ' chars \u00b7 ' + segs + ' segment' + (segs !== 1 ? 's' : '');
+                    renderCanvas();
+                });
+            });
+        }
+
+        function renderCallEditor(panel, step) {
+            panel.innerHTML = `
+                <div class="d-flex align-items-center gap-2 mb-3">
+                    <div class="node-icon call"><i class="bi bi-telephone-fill"></i></div>
+                    <div>
+                        <div class="ep-title">Phone Call</div>
+                        <div class="ep-subtitle">Initiate a call to the lead</div>
+                    </div>
+                </div>
+                <div class="mb-3">
+                    <div class="ep-label">Call script / notes</div>
+                    <textarea class="ep-textarea" id="ep-call-desc" placeholder="e.g. Introduce yourself, mention the email you sent, and ask about their needs..." style="min-height:140px;">${escapeHtml(step.description || '')}</textarea>
+                </div>
+                <div class="alert alert-light border small mb-0">
+                    <i class="bi bi-telephone-outbound me-1"></i> LeadOrbit does not place calls. This step is a reminder to call the lead yourself; the sequence moves on automatically.
+                </div>
+            `;
+            document.getElementById('ep-call-desc').addEventListener('input', e => {
+                step.description = e.target.value;
+                renderCanvas();
+            });
+        }
+
+        // ─── STEP PICKER ────────────────────
+        document.querySelectorAll('.step-type').forEach(el => {
+            el.addEventListener('click', () => {
+                const type = el.dataset.type;
+                const newStep = { type };
+
+                if (type === 'EMAIL') { newStep.subject = ''; newStep.body = ''; newStep.delay_minutes = 0; }
+                else if (type === 'WAIT') { newStep.delay_value = 1; newStep.delay_unit = 'days'; }
+                else if (type === 'LINKEDIN') { newStep.action = 'CONNECT'; newStep.description = ''; }
+                else if (type === 'SMS') { newStep.body = ''; newStep.delay_minutes = 0; }
+                else if (type === 'CALL') { newStep.description = ''; newStep.delay_minutes = 0; }
+                else if (type.startsWith('CONDITION_')) { newStep.condition_time = '1 day'; newStep.yes = []; newStep.no = []; }
+                else { newStep.description = ''; }
+
+                if (addBranchTarget) {
+                    newStep.condition_branch = addBranchTarget.branch;
+                    newStep.condition_parent_index = addBranchTarget.parentIndex;
+                }
+
+                shiftBranchParents(addInsertIndex, 1);
+                steps.splice(addInsertIndex, 0, newStep);
+                selectedNodeIndex = addInsertIndex;
+                addBranchTarget = null;
+                stepPicker.close();
+                renderCanvas();
+                renderEditor();
+                const input = document.querySelector('#editor-content input, #editor-content select, #editor-content textarea');
+                restoreFocus(input, () => document.querySelector(`[data-insert="${selectedNodeIndex + 1}"]`));
+            });
+        });
+
+        document.getElementById('close-picker').addEventListener('click', () => {
+            addBranchTarget = null;
+            stepPicker.close();
+        });
+        stepPicker.addEventListener('cancel', () => { addBranchTarget = null; });
+        stepPicker.addEventListener('click', event => {
+            if (event.target === stepPicker) stepPicker.close();
+        });
+
+        deleteTemplateDialog.querySelectorAll('[data-close-template-confirm]').forEach(button => {
+            button.addEventListener('click', () => deleteTemplateDialog.close());
+        });
+
+        // Native dialogs make the page inert. Wrap Tab at the visible controls
+        // as well, so keyboard navigation stays in the dialog instead of the browser chrome.
+        [stepPicker, templateDialog, deleteTemplateDialog, confirmActionDialog].forEach(dialog => {
+            dialog.addEventListener('keydown', event => {
+                if (event.key !== 'Tab') return;
+                const controls = Array.from(dialog.querySelectorAll(
+                    'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex="0"]'
+                )).filter(control => control.getClientRects().length && control.tabIndex >= 0);
+                const first = controls[0];
+                const last = controls[controls.length - 1];
+                if (event.shiftKey && document.activeElement === first) {
+                    event.preventDefault();
+                    last?.focus();
+                } else if (!event.shiftKey && document.activeElement === last) {
+                    event.preventDefault();
+                    first?.focus();
+                }
+            });
+        });
+
+        // Styled controls support Enter and Space, like native buttons.
+        document.querySelectorAll('.step-type, .picker-tabs .ptab').forEach(control => {
+            control.addEventListener('keydown', event => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault();
+                    control.click();
+                }
+            });
+        });
+
+        document.getElementById('close-template-library').addEventListener('click', closeTemplateLibrary);
+        document.getElementById('template-library-modal').addEventListener('click', (event) => {
+            if (event.target.id === 'template-library-modal') {
+                closeTemplateLibrary();
+            }
+        });
+
+        // Picker tabs
+        document.querySelectorAll('.picker-tabs .ptab').forEach(tab => {
+            tab.addEventListener('click', () => {
+                document.querySelectorAll('.picker-tabs .ptab').forEach(t => {
+                        t.classList.remove('active');
+                        t.setAttribute('aria-pressed', 'false');
+                    });
+                tab.classList.add('active');
+                tab.setAttribute('aria-pressed', 'true');
+                document.getElementById('picker-actions').style.display = tab.dataset.picker === 'actions' ? '' : 'none';
+                document.getElementById('picker-conditions').style.display = tab.dataset.picker === 'conditions' ? '' : 'none';
+            });
+        });
+
+        // ─── TOP BAR TABS ───────────────────
+        document.querySelectorAll('.tab-pills .tab').forEach(tab => {
+            tab.addEventListener('click', async () => {
+                try {
+                    if ((tab.dataset.tab === 'leads' || tab.dataset.tab === 'launch') && !campaignId) {
+                        await saveCampaign();
+                    }
+                    if (tab.dataset.tab === 'leads' && availableLeads.length === 0) {
+                        await loadLeads();
+                    }
+                    switchTab(tab.dataset.tab);
+                } catch (e) {
+                    showToast(e.message || 'Unable to switch tab right now.', true);
+                }
+            });
+        });
+
+        // Status toggle and contextual tooltip
+        const statusToggle = document.getElementById('status-toggle');
+
+        function updateStatusToggleTooltip() {
+            const isActive = statusToggle.classList.contains('on');
+            const description = isActive
+                ? 'Campaign is currently running and sending emails.'
+                : 'Campaign is being prepared and has not started.';
+
+            statusToggle.setAttribute('title', description);
+            statusToggle.setAttribute('data-bs-title', description);
+
+            if (window.bootstrap?.Tooltip) {
+                const existingTooltip = bootstrap.Tooltip.getInstance(statusToggle);
+                if (existingTooltip) existingTooltip.dispose();
+                bootstrap.Tooltip.getOrCreateInstance(statusToggle);
+            }
+        }
+
+        statusToggle.addEventListener('click', function () {
+            if (this.classList.contains('off')) {
+                if (steps.length === 0) {
+                    showAccessibleModal(document.getElementById('activationErrorModal'), {
+                        trigger: statusToggle, initialFocus: '.btn-outline-secondary',
+                    });
+                    return;
+                }
+
+                if (selectedLeadIds.size === 0) {
+                    const warningModal = bootstrap.Modal.getOrCreateInstance(
+                        document.getElementById('activationWarningModal')
+                    );
+                    const confirmButton = document.getElementById('confirm-activation-btn');
+
+                    confirmButton.onclick = () => {
+                        warningModal.hide();
+                        this.classList.remove('off');
+                        this.classList.add('on');
+                        updateStatusToggleTooltip();
+                        if (activeTab === 'launch') renderLaunchTab();
+                    };
+
+                    showAccessibleModal(document.getElementById('activationWarningModal'), {
+                        trigger: statusToggle, initialFocus: '.btn-outline-secondary',
+                    });
+                    return;
+                }
+            }
+
+            this.classList.toggle('on');
+            this.classList.toggle('off');
+            updateStatusToggleTooltip();
+            if (activeTab === 'launch') renderLaunchTab();
+        });
+
+        updateStatusToggleTooltip();
+
+        // ─── SAVE / NEXT ────────────────────
+        document.getElementById('next-step-btn').addEventListener('click', async () => {
+            const btn = document.getElementById('next-step-btn');
+            btn.disabled = true;
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Saving...';
+
+            try {
+                if (activeTab === 'sequence') {
+                    await saveCampaign();
+                    await loadLeads();
+                    switchTab('leads');
+                } else if (activeTab === 'leads') {
+                    await saveCampaign();
+                    await enrollLeads();
+                    announceSave('Campaign and selected leads saved.');
+                    switchTab('launch');
+                } else {
+                    await saveCampaign();
+                    await enrollLeads();
+                    await launchCampaign();
+                    announceSave('Campaign launched.');
+                    // The redirect discards a toast, so hand the confirmation to the next page.
+                    sessionStorage.setItem('leadorbit-flash', JSON.stringify({
+                        message: 'Campaign launched and processing triggered.',
+                    }));
+                    window.location.href = '/campaigns.html';
+                }
+            } catch (e) {
+                announceSave('Campaign operation failed: ' + e.message);
+                showToast('Error: ' + e.message, true);
+            } finally {
+                btn.disabled = false;
+                setNextButtonLabel();
+            }
+        });
+
+        // ─── CTRL+S / CMD+S SAVE ─────────────
+        document.addEventListener('keydown', async (event) => {
+            const isSaveShortcut =
+                (event.ctrlKey || event.metaKey) &&
+                !event.altKey &&
+                !event.shiftKey &&
+                (event.key || '').toLowerCase() === 's';
+
+            if (!isSaveShortcut || activeTab !== 'sequence' || document.querySelector('.modal.show, dialog[open]')) return;
+
+            event.preventDefault();
+
+            const nextBtn = document.getElementById('next-step-btn');
+            if (event.repeat || nextBtn.disabled) return;
+
+            nextBtn.disabled = true;
+            try {
+                await saveCampaign();
+                showToast('Campaign saved');
+            } catch (e) {
+                showToast(e.message || 'Unable to save campaign.', true);
+            } finally {
+                nextBtn.disabled = false;
+            }
+        });
+
+        // ─── INIT ───────────────────────────
+        document.addEventListener('DOMContentLoaded', async () => {
+            document.getElementById('copy-campaign-id-btn')
+    .addEventListener('click', copyCampaignId);
+
+updateCampaignIdDisplay();
+            document.getElementById('settings-icon').addEventListener('click', event => {
+                showAccessibleModal(document.getElementById('campaignSettingsModal'), {
+                    trigger: event.currentTarget, initialFocus: '#setting-stop-reply',
+                });
+            });
+
+            ['setting-track-opens', 'setting-track-clicks'].forEach(settingId => {
+                document.getElementById(settingId).addEventListener('change', () => {
+                    renderCanvas();
+                    if (selectedNodeIndex !== null) renderEditor();
+                });
+            });
+
+            // Only managers and admins have access to preview/test-send.
+            try {
+                const me = await fetchWithAuth('/auth/me/');
+                if (me.ok) {
+                    const user = await me.json();
+                    canPreviewSteps = user.is_active === true && user.is_email_verified === true &&
+                        ['ADMIN', 'MANAGER'].includes(user.role);
+                }
+            } catch (e) { console.warn('Unable to check preview permissions'); }
+
+            // Load connected accounts
+            try {
+                const res = await fetchWithAuth('/connected-accounts/');
+                if (res.ok) {
+                    connectedAccounts = await res.json();
+                    if (connectedAccounts.length > 0) {
+                        selectedConnectedAccountId = connectedAccounts[0].id;
+                    }
+                }
+            } catch (e) { console.warn('No connected accounts'); }
+
+            // Load existing campaign
+            if (editId) {
+                try {
+                    const res = await fetchWithAuth(`/campaigns/${encodeURIComponent(editId)}/`);
+                    if (res.ok) {
+                        const data = await res.json();
+                       campaignId = data.id;
+            rememberSavedSequence(data);
+
+updateCampaignIdDisplay();
+
+document.getElementById('campaign-name').value = data.name;
+                        if (data.status === 'ACTIVE') {
+                            document.getElementById('status-toggle').classList.add('on');
+                            document.getElementById('status-toggle').classList.remove('off');
+                            updateStatusToggleTooltip();
+                        }
+                        if (data.connected_account && data.connected_account.id) {
+                            selectedConnectedAccountId = data.connected_account.id;
+                        }
+                        if (Array.isArray(data.enrolled_lead_ids)) {
+                            selectedLeadIds = new Set(data.enrolled_lead_ids);
+                        }
+                        // Restore steps from settings
+                        if (Array.isArray(data.settings?.steps)) {
+                            steps = data.settings.steps;
+                        } else if (Array.isArray(data.steps)) {
+                            steps = data.steps.map(saved => ({
+                                type: saved.channel_type,
+                                subject: saved.template_subject || '',
+                                body: saved.template_body || '',
+                                delay_minutes: saved.delay_minutes || 0,
+                            }));
+                        }
+
+                        const settings = data.settings || {};
+
+document.getElementById('setting-stop-reply').checked =
+    settings.stop_on_reply ?? true;
+
+document.getElementById('setting-track-opens').checked =
+    settings.track_opens ?? true;
+
+document.getElementById('setting-track-clicks').checked =
+    settings.track_clicks ?? true;
+
+document.getElementById('setting-daily-limit').value =
+    settings.daily_limit ?? 100;
+                    }
+                } catch (e) { console.error(e); }
+            }
+
+            switchTab('sequence');
+        });
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+
+</html>
+
+

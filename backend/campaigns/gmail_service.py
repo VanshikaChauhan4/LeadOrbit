@@ -1,0 +1,362 @@
+"""
+Gmail API service helpers.
+
+Handles: token refresh, message composition (MIME), sending via Gmail API,
+and inbox polling for reply detection.
+"""
+import base64
+import logging
+import re
+from email import policy
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from email.parser import BytesParser
+from email.utils import make_msgid, parseaddr
+
+from django.conf import settings
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+
+from .email_rendering import (
+    TEST_HEADER, TEST_MESSAGE_ID_MARKER, build_email_bodies,
+    is_test_message_id, is_test_subject,
+)
+
+logger = logging.getLogger(__name__)
+BOUNCE_SENDER_NAMES = {'mailer-daemon', 'postmaster'}
+
+GMAIL_API_VERSION = 'v1'
+BOUNCE_QUERY = (
+    'is:unread ('
+    'subject:"Undelivered Mail Returned to Sender" '
+    'OR subject:"Delivery Status Notification (Failure)" '
+    'OR subject:"Mail delivery failed" '
+    'OR subject:"Failure Notice" '
+    'OR from:mailer-daemon '
+    'OR from:postmaster'
+    ')'
+)
+EMAIL_REGEX = re.compile(r'([A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,})', re.IGNORECASE)
+FAILED_RECIPIENT_PATTERNS = (
+    re.compile(r'final-recipient:\s*rfc822;\s*<?([A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,})>?', re.IGNORECASE),
+    re.compile(r'original-recipient:\s*rfc822;\s*<?([A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,})>?', re.IGNORECASE),
+    re.compile(r'x-failed-recipients:\s*<?([A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,})>?', re.IGNORECASE),
+    re.compile(
+        r'delivery to the following recipient(?:s)? failed(?: permanently)?:\s*<?([A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,})>?',
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r'the following message to\s*<?([A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,})>?\s*was undeliverable',
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"couldn't be delivered to\s*<?([A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,})>?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r'address not found:\s*<?([A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,})>?',
+        re.IGNORECASE,
+    ),
+)
+
+
+def _get_credentials(account):
+    """
+    Build google.oauth2.credentials.Credentials from a ConnectedEmailAccount.
+    Auto-refreshes the token if expired.
+    """
+    creds = Credentials(
+        token=account.access_token,
+        refresh_token=account.refresh_token,
+        token_uri='https://oauth2.googleapis.com/token',
+        client_id=settings.GOOGLE_CLIENT_ID,
+        client_secret=settings.GOOGLE_CLIENT_SECRET,
+        scopes=settings.GOOGLE_SCOPES,
+    )
+    if creds.expired and creds.refresh_token:
+        from google.auth.transport.requests import Request
+        creds.refresh(Request())
+        # Persist the refreshed token back to the database
+        account.access_token = creds.token
+        if creds.expiry:
+            from django.utils import timezone
+            account.token_expiry = creds.expiry
+        account.save(update_fields=['access_token', 'token_expiry'])
+    return creds
+
+
+def _build_service(account):
+    """Return an authenticated Gmail API service object."""
+    creds = _get_credentials(account)
+    return build('gmail', GMAIL_API_VERSION, credentials=creds)
+
+
+def _decode_gmail_raw_message(raw_message):
+    """Decode a Gmail API raw message payload into an email.message object."""
+    if not raw_message:
+        return None
+
+    padded = raw_message + ('=' * (-len(raw_message) % 4))
+    raw_bytes = base64.urlsafe_b64decode(padded.encode('utf-8'))
+    return BytesParser(policy=policy.default).parsebytes(raw_bytes)
+
+
+def _extract_text_from_message(message):
+    """Collect relevant text content from a parsed MIME message."""
+    if message is None:
+        return ''
+
+    parts = []
+    for part in message.walk():
+        content_type = part.get_content_type()
+        if content_type not in {'text/plain', 'text/html', 'message/delivery-status'}:
+            continue
+
+        try:
+            content = part.get_content()
+        except Exception:
+            payload = part.get_payload(decode=True)
+            if isinstance(payload, bytes):
+                charset = part.get_content_charset() or 'utf-8'
+                content = payload.decode(charset, errors='ignore')
+            else:
+                content = payload or ''
+
+        if isinstance(content, list):
+            content = '\n'.join(str(item) for item in content)
+        parts.append(str(content))
+
+    return '\n'.join(parts)
+
+
+def is_test_bounce(message):
+    if message is None:
+        return False
+    for part in message.walk():
+        if (
+            part.get(TEST_HEADER) == '1'
+            or is_test_subject(part.get('Subject'))
+            or is_test_message_id(part.get('Message-ID'))
+            or is_test_message_id(part.get('Original-Message-ID'))
+        ):
+            return True
+    text = _extract_text_from_message(message)
+    return bool(
+        re.search(r'(?im)^\s*(?:Original-)?Message-ID:.*\.leadorbit-test@', text)
+        or re.search(r'(?im)^\s*Subject:\s*\[TEST\]', text)
+        or re.search(r'(?im)^\s*X-LeadOrbit-Test:\s*1\s*$', text)
+    )
+
+
+def _normalize_email_list(values, account_email=None):
+    """Normalize parsed addresses and drop duplicates plus sender/bounce aliases."""
+    ignored = {(account_email or '').strip().lower(), 'mailer-daemon', 'postmaster'}
+    normalized = []
+    seen = set()
+
+    for value in values:
+        email = (value or '').strip().strip('<>').lower()
+        if not email or email in ignored or email in seen:
+            continue
+        seen.add(email)
+        normalized.append(email)
+
+    return normalized
+
+
+def _extract_failed_recipients(message, account_email=None):
+    """Extract intended failed-recipient addresses from a bounce message."""
+    if message is None:
+        return []
+
+    headers_text = '\n'.join(f'{key}: {value}' for key, value in message.items())
+    body_text = _extract_text_from_message(message)
+    combined_text = f'{headers_text}\n{body_text}'
+
+    matches = []
+    for pattern in FAILED_RECIPIENT_PATTERNS:
+        matches.extend(pattern.findall(combined_text))
+
+    if matches:
+        return _normalize_email_list(matches, account_email=account_email)
+
+    fallback_emails = _normalize_email_list(
+        EMAIL_REGEX.findall(combined_text),
+        account_email=account_email,
+    )
+    # Fail closed when free-text scanning finds multiple candidates.
+    return fallback_emails if len(fallback_emails) == 1 else []
+
+
+def build_unsubscribe_url(lead):
+    """
+    Build a signed unsubscribe URL for a lead using the backend base URL.
+    """
+    from .utils import generate_unsubscribe_token
+
+    token = generate_unsubscribe_token(lead.id)
+    return f"{settings.BACKEND_BASE_URL}/api/v1/unsubscribe/{lead.id}/{token}/"
+
+
+def add_reply_headers(message, references):
+    """MIME uses angle-bracketed RFC IDs, never Gmail API resource IDs."""
+    ids = [f"<{value.strip('<>')}>" for value in references or ()]
+    if ids:
+        message['In-Reply-To'] = ids[-1]
+        message['References'] = ' '.join(ids)
+
+
+def send_gmail(account, to_email, subject, body_html, unsubscribe_url=None, thread_id=None,
+               *, references=None, return_metadata=False, is_test=False):
+    """
+    Compose and send an email via the Gmail API.
+
+    Returns the Gmail resource ID unless the caller requests threading metadata.
+    """
+    html_body, text_body = build_email_bodies(body_html, unsubscribe_url)
+    service = _build_service(account)
+
+    message = MIMEMultipart('alternative')
+    message['to'] = to_email
+    message['from'] = account.email_address
+    message['subject'] = subject
+    message['Message-ID'] = make_msgid(
+        domain=account.email_address.rsplit('@', 1)[-1],
+        idstring=TEST_MESSAGE_ID_MARKER if is_test else None,
+    )
+    if is_test:
+        message[TEST_HEADER] = '1'
+    add_reply_headers(message, references)
+    if unsubscribe_url:
+        message['List-Unsubscribe'] = f"<{unsubscribe_url}>"
+        # RFC 8058 one-click unsubscribe, which Gmail and Yahoo require from bulk senders.
+        message['List-Unsubscribe-Post'] = 'List-Unsubscribe=One-Click'
+    message.attach(MIMEText(text_body, 'plain'))
+    message.attach(MIMEText(html_body, 'html'))
+
+    raw = base64.urlsafe_b64encode(message.as_bytes()).decode()
+    body = {'raw': raw}
+    if thread_id:
+        body['threadId'] = thread_id
+
+    sent = service.users().messages().send(userId='me', body=body).execute()
+    logger.info(f"Gmail sent → {to_email} | messageId={sent.get('id')}")
+    if return_metadata:
+        return {
+            'id': sent['id'],
+            'threadId': sent.get('threadId'),
+            'rfc_id': message['Message-ID'].strip('<>'),
+        }
+    return sent.get('id')
+
+
+def check_for_replies(account, sent_message_ids):
+    """
+    Poll the Gmail inbox for replies to any of the given message IDs.
+
+    Returns a dict: { sent_message_id: reply_snippet, ... }
+    Only includes IDs that actually received a reply.
+    """
+    service = _build_service(account)
+    replies = {}
+
+    threads = {}
+    for msg_id in dict.fromkeys(sent_message_ids):
+        try:
+            # Get the original message to find its threadId
+            original = service.users().messages().get(
+                userId='me', id=msg_id, format='metadata',
+                metadataHeaders=['Message-ID']
+            ).execute()
+            thread_id = original.get('threadId')
+            if not thread_id:
+                continue
+
+            # Get the thread
+            if thread_id not in threads:
+                threads[thread_id] = service.users().threads().get(
+                    userId='me', id=thread_id, format='metadata', metadataHeaders=['From']
+                ).execute()
+            thread = threads[thread_id]
+
+            # The newest message from someone else in the thread is the reply.
+            for m in reversed(thread.get('messages', [])):
+                if m.get('id') != msg_id and _is_reply_from_recipient(m, account.email_address):
+                    replies[msg_id] = m.get('snippet', '(reply detected)')
+                    break
+        except Exception as e:
+            logger.warning(f"Error checking reply for {msg_id}: {e}")
+
+    return replies
+
+
+def _is_reply_from_recipient(message, account_email):
+    """
+    Gmail threads bounce notices and the sender's own follow-ups with the
+    original message; neither of those is a reply from the lead.
+    """
+    if 'SENT' in (message.get('labelIds') or []):
+        return False
+    headers = (message.get('payload') or {}).get('headers') or []
+    sender = next((h.get('value') or '' for h in headers if (h.get('name') or '').lower() == 'from'), '')
+    address = (parseaddr(sender)[1] or sender).strip().lower()
+    if not address:
+        return True
+    if account_email and address == account_email.strip().lower():
+        return False
+    return address.split('@', 1)[0] not in BOUNCE_SENDER_NAMES
+
+
+def find_gmail_bounce_candidates(account, max_results=25):
+    """
+    Return unread bounce-like Gmail messages and any failed recipients parsed from them.
+    """
+    service = _build_service(account)
+    response = service.users().messages().list(
+        userId='me',
+        q=BOUNCE_QUERY,
+        maxResults=max_results,
+    ).execute()
+
+    candidates = []
+    for item in response.get('messages', []):
+        message_id = item.get('id')
+        if not message_id:
+            continue
+
+        try:
+            raw_message = service.users().messages().get(
+                userId='me',
+                id=message_id,
+                format='raw',
+            ).execute()
+            parsed = _decode_gmail_raw_message(raw_message.get('raw'))
+            candidates.append(
+                {
+                    'message_id': message_id,
+                    'subject': parsed.get('Subject', '') if parsed else '',
+                    'is_test': is_test_bounce(parsed),
+                    'failed_recipients': _extract_failed_recipients(
+                        parsed,
+                        account_email=account.email_address,
+                    ),
+                }
+            )
+        except Exception as exc:
+            logger.warning(f"Skipping Gmail bounce candidate {message_id}: {exc}")
+            continue
+
+    return candidates
+
+
+def mark_gmail_message_as_read(account, message_id):
+    """Remove the UNREAD label from a Gmail message after processing it."""
+    if not message_id:
+        return
+
+    service = _build_service(account)
+    service.users().messages().modify(
+        userId='me',
+        id=message_id,
+        body={'removeLabelIds': ['UNREAD']},
+    ).execute()

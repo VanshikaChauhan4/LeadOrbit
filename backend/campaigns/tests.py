@@ -1,0 +1,4232 @@
+import itertools
+from base64 import urlsafe_b64decode
+from datetime import datetime, time, timedelta, timezone as dt_timezone
+from types import SimpleNamespace
+from email import message_from_bytes, message_from_string
+from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlparse
+
+from bs4 import BeautifulSoup
+from django.core import signing
+from django.core.exceptions import ImproperlyConfigured
+from django.db import connection
+from django.test import Client, SimpleTestCase, override_settings
+from django.utils import timezone
+from rest_framework import status
+from rest_framework.test import APITestCase
+
+from campaigns.models import (
+    Campaign, CampaignLead, ConnectedEmailAccount, DailySendCount, MailboxDailySendCount, SequenceStep,
+)
+from campaigns.fields import decrypt_mailbox_credential, encrypt_mailbox_credential
+from campaigns.ai import _apply_merge_tags, personalize_email
+from campaigns.email_rendering import html_to_text, plain_text_to_html
+from campaigns.gmail_service import check_for_replies, send_gmail
+from campaigns.mailbox_service import find_imap_bounce_candidates, send_smtp_email
+from campaigns.tasks import (
+    _detect_reply_for_campaign_lead,
+    _execute_condition_event_step,
+    _execute_condition_reply_step,
+    _reserve_daily_send,
+    check_imap_bounces,
+    _get_campaign_steps,
+    poll_gmail_for_replies,
+    process_active_leads,
+    process_active_leads_once,
+    rewrite_email_links,
+    send_email_step,
+    update_warmup_limits,
+)
+from campaigns.utils import generate_click_token, generate_unsubscribe_token
+from leads.models import BlockedDomain, Lead
+from tenants.models import Organization
+from users.models import User
+
+
+class FallbackMergeTagTests(SimpleTestCase):
+    def setUp(self):
+        self.lead = SimpleNamespace(
+            first_name='', last_name=None, company='  ', email='casey@example.test',
+            custom_variables={'Team Size': 0, 'Subscribed': False, 'Region': None},
+        )
+
+    @override_settings(AI_PROVIDER='none')
+    def test_personalization_renders_fallbacks_in_subject_and_body(self):
+        subject, body = personalize_email(
+            "Hi {{ first_name | default: 'there' }}",
+            'Hello {{ company || "your team" }} from {{ email || "unknown" }}.',
+            self.lead,
+        )
+        self.assertEqual(subject, 'Hi there')
+        self.assertEqual(body, 'Hello your team from casey@example.test.')
+
+    def test_nonblank_standard_and_custom_values_take_precedence(self):
+        self.lead.first_name = 'Casey'
+        self.assertEqual(
+            _apply_merge_tags(
+                "{{ firstName || 'friend' }}: {{ team_size | default: 'unknown' }}"
+                " ({{ subscribed || 'unknown' }})",
+                self.lead,
+            ),
+            'Casey: 0 (False)',
+        )
+
+    def test_missing_values_and_quoted_literals(self):
+        cases = [
+            ("{{ region | default: 'local' }}", 'local'),
+            ('{{ missing || "" }}', ''),
+            (r"{{ lastName || 'it\'s {{ literal }}' }}", "it's {{ literal }}"),
+            (r'{{ missing | default: "say \"hello\" \\ team" }}', r'say "hello" \ team'),
+        ]
+        for template, expected in cases:
+            with self.subTest(template=template):
+                self.assertEqual(_apply_merge_tags(template, self.lead), expected)
+
+    def test_plain_and_malformed_tags_keep_existing_behavior(self):
+        template = "{{first_name}}|{{missing}}|{{ first_name || unquoted }}|{{lastName | other: 'x'}}"
+        self.assertEqual(
+            _apply_merge_tags(template, self.lead),
+            "|{{missing}}|{{ first_name || unquoted }}|{{lastName | other: 'x'}}",
+        )
+
+
+@override_settings(GEMINI_API_KEY='')
+class CampaignWorkflowTests(APITestCase):
+    def setUp(self):
+        self.organization = Organization.objects.create(name='Acme')
+        self.user = User.objects.create_user(
+            email='owner@acme.test',
+            password='StrongPass123!',
+            organization=self.organization,
+            role='ADMIN',
+        )
+        self.client.force_authenticate(self.user)
+
+    def _post_webhook(self, payload):
+        with self.settings(WEBHOOK_SECRET='hook-secret'):
+            return self.client.post(
+                '/api/v1/webhooks/email/',
+                payload,
+                format='json',
+                HTTP_X_WEBHOOK_SECRET='hook-secret',
+            )
+
+    def _create_tracking_campaign_lead(
+        self,
+        name,
+        email,
+        settings,
+        channel_type='EMAIL',
+        template_body='Visit https://example.test/resource',
+    ):
+        sender = name.lower().replace(' ', '-') + '@acme.test'
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address=sender,
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name=name,
+            status='ACTIVE',
+            settings=settings,
+            connected_account=account,
+        )
+        step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type=channel_type,
+            delay_minutes=0,
+            template_subject='Tracking test',
+            template_body=template_body,
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email=email,
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+        return campaign, campaign_lead, step
+
+    def _send_with_mocks(self, campaign_lead, step, send_result='message-id'):
+        side_effect = send_result if isinstance(send_result, Exception) else None
+        return_value = None if side_effect else send_result
+        with patch(
+            'campaigns.tasks.personalize_email', return_value=('Subject', 'Body'),
+        ), patch(
+            'campaigns.tasks.send_gmail', return_value=return_value, side_effect=side_effect,
+        ) as send_email:
+            send_email_step(campaign_lead.id, step.id)
+        return send_email
+
+    def _daily_count(self, organization=None):
+        row = DailySendCount.objects.filter(
+            organization=organization or self.organization, date=timezone.now().date(),
+        ).first()
+        return row.count if row else 0
+
+    def test_organization_daily_send_limit_defaults_to_1000(self):
+        self.assertEqual(Organization.objects.create(name='Fresh org').global_daily_send_limit, 1000)
+
+    def test_webhook_rejects_non_object_json_bodies(self):
+        for payload in ([], 'ping', 42, True):
+            with self.subTest(payload=payload):
+                response = self._post_webhook(payload)
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_webhook_rejects_non_string_event(self):
+        response = self._post_webhook({'event': ['open'], 'email': 'lead@acme.test'})
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_campaign_leads_rejects_unknown_status_filter(self):
+        campaign, _, _ = self._create_tracking_campaign_lead(
+            'Status filter', 'status-filter@recipient.test', {},
+        )
+        url = f'/api/v1/campaigns/{campaign.id}/leads/'
+        for value in ('NOPE', 'active-ish', "ACTIVE' OR '1'='1"):
+            with self.subTest(status=value):
+                response = self.client.get(url, {'status': value})
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        # Valid values still work, including lower-case from the frontend.
+        for value in ('ACTIVE', 'active', 'ENROLLED'):
+            with self.subTest(status=value):
+                response = self.client.get(url, {'status': value})
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+        response = self.client.get(url, {'status': 'ACTIVE'})
+        self.assertEqual(response.data['total_leads'], 1)
+
+    def test_reserve_daily_send_stops_at_the_limit(self):
+        self.organization.global_daily_send_limit = 2
+        self.organization.save(update_fields=['global_daily_send_limit'])
+
+        results = [_reserve_daily_send(self.organization) for _ in range(3)]
+
+        self.assertEqual(results, [True, True, False])
+        self.assertEqual(self._daily_count(), 2)
+
+    def test_daily_limit_is_shared_by_all_campaigns_of_the_organization(self):
+        self.organization.global_daily_send_limit = 2
+        self.organization.save(update_fields=['global_daily_send_limit'])
+        leads = [
+            self._create_tracking_campaign_lead(f'Limit {n}', f'limit-{n}@recipient.test', {})
+            for n in 'ABC'
+        ]
+
+        sent = [self._send_with_mocks(clead, step).called for _, clead, step in leads]
+
+        self.assertEqual(sent, [True, True, False])
+        _, blocked_lead, blocked_step = leads[2]
+        blocked_lead.refresh_from_db()
+        self.assertEqual(blocked_lead.status, 'ACTIVE')
+        self.assertEqual(blocked_lead.current_step_id, blocked_step.id)
+        tomorrow = timezone.now().date() + timedelta(days=1)
+        self.assertEqual(blocked_lead.next_execution_time.date(), tomorrow)
+        self.assertEqual(blocked_lead.next_execution_time.hour, 0)
+
+    def test_deferred_lead_is_sent_when_a_new_day_starts(self):
+        self.organization.global_daily_send_limit = 1
+        self.organization.save(update_fields=['global_daily_send_limit'])
+        DailySendCount.objects.create(
+            organization=self.organization,
+            date=timezone.now().date() - timedelta(days=1),
+            count=1,
+        )
+        _, clead, step = self._create_tracking_campaign_lead('Next day', 'next-day@recipient.test', {})
+
+        self.assertTrue(self._send_with_mocks(clead, step).called)
+        self.assertEqual(self._daily_count(), 1)
+
+    def test_warmup_advances_by_calendar_day_and_ignores_repeated_runs(self):
+        campaign, _, _ = self._create_tracking_campaign_lead('Warmup', 'warmup@recipient.test', {})
+        account = campaign.connected_account
+        now = timezone.now()
+        ConnectedEmailAccount.objects.filter(pk=account.pk).update(
+            **ConnectedEmailAccount.initial_warmup_fields(self.organization.global_daily_send_limit),
+        )
+        self.assertEqual(update_warmup_limits(), 0)
+
+        for elapsed_days, expected_day, expected_limit, enabled in (
+            (1, 2, 15, True),
+            (5, 6, 85, True),
+            (13, 14, 1000, False),
+        ):
+            with patch('campaigns.tasks.timezone.now', return_value=now + timedelta(days=elapsed_days)):
+                self.assertEqual(update_warmup_limits(), 1)
+                self.assertEqual(update_warmup_limits(), 0)
+            account.refresh_from_db()
+            self.assertEqual(account.warmup_day, expected_day)
+            self.assertEqual(account.daily_send_limit, expected_limit)
+            self.assertEqual(account.warmup_enabled, enabled)
+
+    def test_warmup_stops_at_a_lower_ceiling(self):
+        self.organization.global_daily_send_limit = 12
+        self.organization.save(update_fields=['global_daily_send_limit'])
+        campaign, _, _ = self._create_tracking_campaign_lead('Low ceiling', 'low@recipient.test', {})
+        account = campaign.connected_account
+        ConnectedEmailAccount.objects.filter(pk=account.pk).update(
+            warmup_enabled=True,
+            warmup_start_date=timezone.now().date() - timedelta(days=1),
+            warmup_day=1,
+            daily_send_limit=10,
+        )
+        self.assertEqual(update_warmup_limits(), 1)
+        account.refresh_from_db()
+        self.assertEqual(account.warmup_day, 2)
+        self.assertEqual(account.daily_send_limit, 12)
+        self.assertFalse(account.warmup_enabled)
+
+    def test_mailbox_quota_defers_sends_and_releases_failed_reservations(self):
+        first, first_lead, first_step = self._create_tracking_campaign_lead(
+            'First mailbox', 'first@recipient.test', {},
+        )
+        second, second_lead, second_step = self._create_tracking_campaign_lead(
+            'Other mailbox', 'other@recipient.test', {},
+        )
+        account = first.connected_account
+        ConnectedEmailAccount.objects.filter(pk=account.pk).update(daily_send_limit=1)
+        self._send_with_mocks(first_lead, first_step, send_result=RuntimeError('provider down'))
+        self.assertEqual(MailboxDailySendCount.objects.get(mailbox=account).count, 0)
+        self.assertEqual(self._daily_count(), 0)
+
+        first_lead.next_execution_time = timezone.now()
+        first_lead.save(update_fields=['next_execution_time'])
+        self.assertTrue(self._send_with_mocks(first_lead, first_step).called)
+
+        second.connected_account = account
+        second.save(update_fields=['connected_account'])
+        self.assertFalse(self._send_with_mocks(second_lead, second_step).called)
+        second_lead.refresh_from_db()
+        self.assertEqual(second_lead.next_execution_time.date(), timezone.now().date() + timedelta(days=1))
+        self.assertEqual(MailboxDailySendCount.objects.get(mailbox=account).count, 1)
+        self.assertEqual(self._daily_count(), 1)
+
+    def test_daily_limit_is_counted_per_organization(self):
+        self.organization.global_daily_send_limit = 1
+        self.organization.save(update_fields=['global_daily_send_limit'])
+        full_org = Organization.objects.create(name='Full org', global_daily_send_limit=1)
+        quiet_org = Organization.objects.create(name='Quiet org', global_daily_send_limit=5)
+        today = timezone.now().date()
+        DailySendCount.objects.create(organization=full_org, date=today, count=1)
+        DailySendCount.objects.create(organization=quiet_org, date=today, count=0)
+        _, clead, step = self._create_tracking_campaign_lead('Own org', 'own-org@recipient.test', {})
+
+        self.assertTrue(self._send_with_mocks(clead, step).called)
+        self.assertEqual(self._daily_count(), 1)
+        self.assertEqual(self._daily_count(full_org), 1)
+        self.assertEqual(self._daily_count(quiet_org), 0)
+
+    def test_failed_send_does_not_use_up_the_daily_limit(self):
+        self.organization.global_daily_send_limit = 1
+        self.organization.save(update_fields=['global_daily_send_limit'])
+        _, clead, step = self._create_tracking_campaign_lead('Failing', 'failing@recipient.test', {})
+
+        self._send_with_mocks(clead, step, send_result=RuntimeError('smtp down'))
+
+        self.assertEqual(self._daily_count(), 0)
+        clead.refresh_from_db()
+        clead.next_execution_time = timezone.now() - timedelta(minutes=1)
+        clead.save(update_fields=['next_execution_time'])
+        self.assertTrue(self._send_with_mocks(clead, step).called)
+        self.assertEqual(self._daily_count(), 1)
+
+    def test_send_email_step_only_rewrites_links_when_click_tracking_enabled(self):
+        cases = (
+            ('Click tracking disabled', {'track_clicks': False}, False),
+            ('Click tracking enabled', {'track_clicks': True}, True),
+            ('Click tracking default', {}, True),
+        )
+
+        for name, settings, should_rewrite in cases:
+            with self.subTest(name=name):
+                _, campaign_lead, step = self._create_tracking_campaign_lead(
+                    name,
+                    f'{name.lower().replace(" ", "-")}@recipient.test',
+                    settings,
+                    template_body='Visit https://example.test/resource',
+                )
+                with patch(
+                    'campaigns.tasks.personalize_email',
+                    return_value=('Tracking test', 'Visit https://example.test/resource'),
+                ), patch(
+                    'campaigns.tasks.rewrite_email_links',
+                    wraps=rewrite_email_links,
+                ) as rewrite_links, patch(
+                    'campaigns.tasks.send_gmail',
+                    return_value=f'{name}-message',
+                ) as send_email:
+                    send_email_step(campaign_lead.id, step.id)
+
+                sent_body = send_email.call_args.args[3]
+                if should_rewrite:
+                    rewrite_links.assert_called_once()
+                    self.assertIn('/api/v1/clicks/track/?t=', sent_body)
+                else:
+                    rewrite_links.assert_not_called()
+                    self.assertIn('href="https://example.test/resource"', sent_body)
+                    self.assertNotIn('/api/v1/clicks/track/', sent_body)
+
+    def test_email_webhook_ignores_open_and_click_when_tracking_disabled(self):
+        _, open_lead, _ = self._create_tracking_campaign_lead(
+            'Open tracking disabled',
+            'open-disabled@recipient.test',
+            {'track_opens': False},
+            channel_type='CONDITION_OPEN',
+        )
+        _, click_lead, _ = self._create_tracking_campaign_lead(
+            'Click tracking disabled',
+            'click-disabled@recipient.test',
+            {'track_clicks': False},
+            channel_type='CONDITION_CLICK',
+        )
+
+        with patch('campaigns.tasks._execute_condition_open_step') as open_condition, patch(
+            'campaigns.tasks._execute_condition_click_step'
+        ) as click_condition:
+            open_response = self._post_webhook({
+                'event': 'open',
+                'email': 'open-disabled@recipient.test',
+            })
+            click_response = self._post_webhook({
+                'event': 'click',
+                'email': 'click-disabled@recipient.test',
+            })
+
+        self.assertEqual(open_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(click_response.status_code, status.HTTP_200_OK)
+        open_lead.refresh_from_db()
+        click_lead.refresh_from_db()
+        self.assertIsNone(open_lead.last_opened_at)
+        self.assertIsNone(click_lead.last_clicked_at)
+        open_condition.assert_not_called()
+        click_condition.assert_not_called()
+
+    def test_email_webhook_records_open_and_click_when_tracking_enabled(self):
+        _, open_lead, _ = self._create_tracking_campaign_lead(
+            'Open tracking enabled',
+            'open-enabled@recipient.test',
+            {'track_opens': True},
+            channel_type='CONDITION_OPEN',
+        )
+        _, click_lead, _ = self._create_tracking_campaign_lead(
+            'Click tracking enabled webhook',
+            'click-enabled@recipient.test',
+            {'track_clicks': True},
+            channel_type='CONDITION_CLICK',
+        )
+
+        with patch('campaigns.tasks._execute_condition_open_step') as open_condition, patch(
+            'campaigns.tasks._execute_condition_click_step'
+        ) as click_condition:
+            open_response = self._post_webhook({
+                'event': 'open',
+                'email': 'open-enabled@recipient.test',
+            })
+            click_response = self._post_webhook({
+                'event': 'click',
+                'email': 'click-enabled@recipient.test',
+            })
+
+        self.assertEqual(open_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(click_response.status_code, status.HTTP_200_OK)
+        open_lead.refresh_from_db()
+        click_lead.refresh_from_db()
+        self.assertIsNotNone(open_lead.last_opened_at)
+        self.assertIsNotNone(click_lead.last_clicked_at)
+        open_condition.assert_called_once()
+        click_condition.assert_called_once()
+
+    def test_click_tracking_redirect_does_not_record_disabled_clicks(self):
+        _, campaign_lead, step = self._create_tracking_campaign_lead(
+            'Redirect tracking disabled',
+            'redirect-disabled@recipient.test',
+            {'track_clicks': False},
+            channel_type='CONDITION_CLICK',
+        )
+        destination = 'https://example.test/landing'
+        token = generate_click_token(campaign_lead.id, step.id, destination)
+
+        with patch('campaigns.tasks._execute_condition_click_step') as click_condition:
+            response = self.client.get(
+                '/api/v1/clicks/track/',
+                {'t': token, 'dest': destination},
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_302_FOUND)
+        self.assertEqual(response['Location'], destination)
+        campaign_lead.refresh_from_db()
+        self.assertIsNone(campaign_lead.last_clicked_at)
+        click_condition.assert_not_called()
+
+    def test_click_tracking_redirect_records_click_by_default(self):
+        _, campaign_lead, step = self._create_tracking_campaign_lead(
+            'Redirect tracking default',
+            'redirect-default@recipient.test',
+            {},
+            channel_type='CONDITION_CLICK',
+        )
+        destination = 'https://example.test/default'
+        token = generate_click_token(campaign_lead.id, step.id, destination)
+
+        with patch('campaigns.tasks._execute_condition_click_step') as click_condition:
+            response = self.client.get(
+                '/api/v1/clicks/track/',
+                {'t': token, 'dest': destination},
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_302_FOUND)
+        self.assertEqual(response['Location'], destination)
+        campaign_lead.refresh_from_db()
+        self.assertIsNotNone(campaign_lead.last_clicked_at)
+        click_condition.assert_called_once()
+
+    def _make_campaign(self, status='ACTIVE', last_sent_days_ago=None, created_days_ago=0):
+        campaign = Campaign.objects.create(
+            organization=self.organization, name='Stale check', status=status,
+        )
+        updates = {'created_at': timezone.now() - timedelta(days=created_days_ago)}
+        if last_sent_days_ago is not None:
+            updates['last_sent_at'] = timezone.now() - timedelta(days=last_sent_days_ago)
+        Campaign.objects.filter(id=campaign.id).update(**updates)
+        return campaign
+
+    def _is_stale(self, campaign):
+        response = self.client.get(f'/api/v1/campaigns/{campaign.id}/')
+        self.assertEqual(response.status_code, 200)
+        return response.data['is_stale']
+
+    def test_active_campaign_with_no_send_for_over_14_days_is_stale(self):
+        campaign = self._make_campaign(last_sent_days_ago=15, created_days_ago=30)
+        self.assertTrue(self._is_stale(campaign))
+
+    def test_active_campaign_that_sent_recently_is_not_stale(self):
+        campaign = self._make_campaign(last_sent_days_ago=2, created_days_ago=30)
+        self.assertFalse(self._is_stale(campaign))
+
+    def test_new_active_campaign_that_has_not_sent_yet_is_not_stale(self):
+        self.assertFalse(self._is_stale(self._make_campaign()))
+
+    def test_old_active_campaign_that_never_sent_is_stale(self):
+        self.assertTrue(self._is_stale(self._make_campaign(created_days_ago=20)))
+
+    def test_paused_campaign_is_never_stale(self):
+        campaign = self._make_campaign(status='PAUSED', last_sent_days_ago=40, created_days_ago=60)
+        self.assertFalse(self._is_stale(campaign))
+
+
+    def test_duplicate_campaign_copies_settings_steps_but_not_leads_or_counters(self):
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization, connected_by=self.user,
+            email_address='duplicate-sender@acme.test', provider='GOOGLE',
+        )
+        source = Campaign.objects.create(
+            organization=self.organization, name='Outreach', status='ACTIVE',
+            connected_account=account,
+            settings={'timezone': 'UTC', 'steps': [{'type': 'EMAIL', 'subject': 'Hello'}]},
+            leads_count=5, sent_count=4, open_count=3, reply_count=2,
+            clicked_count=1, bounced_count=1, last_sent_at=timezone.now(),
+        )
+        originals = [
+            SequenceStep.objects.create(
+                organization=self.organization, campaign=source,
+                step_order=order, channel_type=channel,
+                delay_minutes=delay, template_subject=subject, template_body=body,
+            )
+            for order, channel, delay, subject, body in [
+                (1, 'EMAIL', 0, 'Welcome', 'Hello {{firstName}}'),
+                (2, 'WAIT', 1440, '', ''),
+            ]
+        ]
+        response = self.client.post(f'/api/v1/campaigns/{source.id}/duplicate/')
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        copied = Campaign.objects.get(pk=response.data['id'])
+        self.assertNotEqual(copied.id, source.id)
+        self.assertEqual(copied.organization_id, self.organization.id)
+        self.assertEqual(copied.name, 'Outreach (Copy)')
+        self.assertEqual(copied.status, 'DRAFT')
+        self.assertEqual(copied.settings, source.settings)
+        self.assertEqual(copied.connected_account_id, account.id)
+        self.assertIsNone(copied.last_sent_at)
+        for field in ('leads_count', 'sent_count', 'open_count', 'reply_count', 'clicked_count', 'bounced_count'):
+            self.assertEqual(getattr(copied, field), 0, field)
+        self.assertFalse(copied.enrolled_leads.exists())
+        steps = list(copied.steps.order_by('step_order'))
+        self.assertEqual(len(steps), len(originals))
+        self.assertEqual(
+            [(s.step_order, s.channel_type, s.delay_minutes, s.template_subject, s.template_body) for s in steps],
+            [(s.step_order, s.channel_type, s.delay_minutes, s.template_subject, s.template_body) for s in originals],
+        )
+        self.assertTrue(all(step.id != original.id for step, original in zip(steps, originals)))
+        self.assertEqual(len(response.data['steps']), 2)
+        source.refresh_from_db()
+        self.assertEqual(source.status, 'ACTIVE')
+        self.assertEqual(source.leads_count, 5)
+
+    def test_duplicate_campaign_with_no_steps_and_max_length_name(self):
+        name = 'A' * 255
+        original = Campaign.objects.create(organization=self.organization, name=name)
+        response = self.client.post(f'/api/v1/campaigns/{original.id}/duplicate/')
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        copied = Campaign.objects.get(pk=response.data['id'])
+        self.assertEqual(copied.name, 'A' * 248 + ' (Copy)')
+        self.assertFalse(copied.steps.exists())
+        self.assertEqual(copied.status, 'DRAFT')
+
+    def test_duplicate_requires_manager_permission_and_post(self):
+        original = Campaign.objects.create(organization=self.organization, name='Restricted')
+        url = f'/api/v1/campaigns/{original.id}/duplicate/'
+        self.assertEqual(self.client.get(url).status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        self.user.role = 'MEMBER'
+        self.user.save(update_fields=['role'])
+        self.assertEqual(self.client.post(url).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(Campaign.objects.filter(organization=self.organization).count(), 1)
+        self.client.force_authenticate(user=None)
+        self.assertIn(self.client.post(url).status_code, (401, 403))
+
+    def test_duplicate_cannot_access_another_organization(self):
+        other_org = Organization.objects.create(name='Other org')
+        other = Campaign.objects.create(organization=other_org, name='Private')
+        response = self.client.post(f'/api/v1/campaigns/{other.id}/duplicate/')
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(Campaign.objects.filter(organization=self.organization).count(), 0)
+
+    def test_duplicate_rolls_back_when_copying_steps_fails(self):
+        original = Campaign.objects.create(organization=self.organization, name='Atomic')
+        SequenceStep.objects.create(
+            organization=self.organization, campaign=original,
+            step_order=1, channel_type='EMAIL', template_body='Hello',
+        )
+        with patch('campaigns.views.SequenceStep.objects.bulk_create', side_effect=RuntimeError('simulated failure')):
+            with self.assertRaises(RuntimeError):
+                self.client.post(f'/api/v1/campaigns/{original.id}/duplicate/')
+        self.assertEqual(Campaign.objects.filter(organization=self.organization).count(), 1)
+
+    def test_create_campaign_syncs_sequence_steps_from_builder_payload(self):
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='sender@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+
+        payload = {
+            'name': 'Onboarding',
+            'status': 'ACTIVE',
+            'settings': {
+                'timezone': 'UTC',
+                'steps': [
+                    {'type': 'EMAIL', 'subject': 'Hello {{firstName}}', 'body': 'Hi {{firstName}}'},
+                    {'type': 'WAIT', 'delay_value': 2, 'delay_unit': 'days'},
+                ],
+            },
+            'connected_account_id': str(account.id),
+        }
+
+        response = self.client.post('/api/v1/campaigns/', payload, format='json')
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+
+        campaign = Campaign.objects.get(id=response.data['id'])
+        self.assertEqual(campaign.connected_account_id, account.id)
+
+        steps = list(campaign.steps.order_by('step_order'))
+        self.assertEqual(len(steps), 2)
+        self.assertEqual(steps[0].channel_type, 'EMAIL')
+        self.assertEqual(steps[0].template_subject, 'Hello {{firstName}}')
+        self.assertEqual(steps[1].channel_type, 'WAIT')
+        self.assertEqual(steps[1].delay_minutes, 2880)
+
+    def test_create_custom_connected_account_from_settings(self):
+        payload = {
+            'email_address': 'custom-sender@acme.test',
+            'smtp_host': 'smtp.acme.test',
+            'smtp_port': 587,
+            'smtp_username': 'smtp-user',
+            'smtp_password': 'smtp-pass',
+            'smtp_use_tls': True,
+            'smtp_use_ssl': False,
+            'imap_host': 'imap.acme.test',
+            'imap_port': 993,
+            'imap_username': 'imap-user',
+            'imap_password': 'imap-pass',
+            'imap_use_ssl': True,
+        }
+
+        response = self.client.post('/api/v1/connected-accounts/', payload, format='json')
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data['provider'], 'CUSTOM')
+        self.assertTrue(response.data['supports_smtp'])
+        self.assertTrue(response.data['supports_imap'])
+
+        account = ConnectedEmailAccount.objects.get(email_address='custom-sender@acme.test')
+        self.assertEqual(account.provider, 'CUSTOM')
+        self.assertEqual(account.smtp_host, 'smtp.acme.test')
+        self.assertEqual(account.imap_host, 'imap.acme.test')
+        self.assertEqual(account.connected_by, self.user)
+        self.assertTrue(account.warmup_enabled)
+        self.assertEqual(account.warmup_start_date, timezone.now().date())
+        self.assertEqual(account.warmup_day, 1)
+        self.assertEqual(account.daily_send_limit, 10)
+
+        ConnectedEmailAccount.objects.filter(pk=account.pk).update(warmup_day=2, daily_send_limit=15)
+        response = self.client.post('/api/v1/connected-accounts/', payload, format='json')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        account.refresh_from_db()
+        self.assertEqual(account.warmup_day, 2)
+        self.assertEqual(account.daily_send_limit, 15)
+
+    def test_create_custom_connected_account_matches_email_case_insensitively(self):
+        payload = {
+            'email_address': 'Case-Sender@acme.test',
+            'smtp_host': 'smtp.acme.test',
+            'smtp_port': 587,
+            'smtp_username': 'smtp-user',
+            'smtp_password': 'smtp-pass',
+            'smtp_use_tls': True,
+            'smtp_use_ssl': False,
+            'imap_host': 'imap.acme.test',
+            'imap_port': 993,
+            'imap_username': 'imap-user',
+            'imap_password': 'imap-pass',
+            'imap_use_ssl': True,
+        }
+
+        response = self.client.post('/api/v1/connected-accounts/', payload, format='json')
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        account = ConnectedEmailAccount.objects.get(email_address__iexact='case-sender@acme.test')
+        ConnectedEmailAccount.objects.filter(pk=account.pk).update(warmup_day=4, daily_send_limit=40)
+
+        payload['email_address'] = 'case-sender@acme.test'
+        payload['smtp_host'] = 'smtp2.acme.test'
+        response = self.client.post('/api/v1/connected-accounts/', payload, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            ConnectedEmailAccount.objects.filter(email_address__iexact='case-sender@acme.test').count(),
+            1,
+        )
+        account.refresh_from_db()
+        self.assertEqual(account.smtp_host, 'smtp2.acme.test')
+        self.assertEqual(account.warmup_day, 4)
+        self.assertEqual(account.daily_send_limit, 40)
+
+    def test_create_custom_connected_account_requires_secure_smtp_transport(self):
+        payload = {
+            'email_address': 'insecure-sender@acme.test',
+            'smtp_host': 'smtp.acme.test',
+            'smtp_port': 25,
+            'smtp_username': 'smtp-user',
+            'smtp_password': 'smtp-pass',
+            'smtp_use_tls': False,
+            'smtp_use_ssl': False,
+            'imap_host': 'imap.acme.test',
+            'imap_port': 993,
+            'imap_username': 'imap-user',
+            'imap_password': 'imap-pass',
+            'imap_use_ssl': True,
+        }
+
+        response = self.client.post('/api/v1/connected-accounts/', payload, format='json')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('smtp_use_tls', response.data)
+
+    def test_custom_connected_account_passwords_are_encrypted_at_rest(self):
+        payload = {
+            'email_address': 'encrypted-sender@acme.test',
+            'smtp_host': 'smtp.acme.test',
+            'smtp_port': 587,
+            'smtp_username': 'smtp-user',
+            'smtp_password': 'smtp-pass',
+            'smtp_use_tls': True,
+            'smtp_use_ssl': False,
+            'imap_host': 'imap.acme.test',
+            'imap_port': 993,
+            'imap_username': 'imap-user',
+            'imap_password': 'imap-pass',
+            'imap_use_ssl': True,
+        }
+
+        response = self.client.post('/api/v1/connected-accounts/', payload, format='json')
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+
+        account = ConnectedEmailAccount.objects.get(email_address='encrypted-sender@acme.test')
+        self.assertEqual(account.smtp_password, 'smtp-pass')
+        self.assertEqual(account.imap_password, 'imap-pass')
+
+        with connection.cursor() as cursor:
+            param = account.id.hex if connection.vendor == 'sqlite' else str(account.id)
+            cursor.execute(
+                "SELECT smtp_password, imap_password FROM campaigns_connectedemailaccount WHERE id = %s",
+                [param],
+            )
+            stored_smtp_password, stored_imap_password = cursor.fetchone()
+
+        self.assertNotEqual(stored_smtp_password, 'smtp-pass')
+        self.assertNotEqual(stored_imap_password, 'imap-pass')
+        self.assertTrue(stored_smtp_password.startswith('enc::'))
+        self.assertTrue(stored_imap_password.startswith('enc::'))
+
+    def test_encrypt_mailbox_credential_encrypts_plaintext_with_prefix(self):
+        raw_password = 'enc::not-actually-encrypted'
+        encrypted_password = encrypt_mailbox_credential(raw_password)
+
+        self.assertNotEqual(encrypted_password, raw_password)
+        self.assertTrue(encrypted_password.startswith('enc::'))
+        self.assertEqual(decrypt_mailbox_credential(encrypted_password), raw_password)
+
+    @override_settings(DEBUG=False, MAILBOX_CREDENTIALS_ENCRYPTION_KEY='')
+    def test_encrypt_mailbox_credential_requires_dedicated_key_outside_debug(self):
+        with self.assertRaises(ImproperlyConfigured):
+            encrypt_mailbox_credential('smtp-pass')
+
+    def test_create_campaign_supports_all_step_and_condition_types(self):
+        payload = {
+            'name': 'All step types',
+            'status': 'DRAFT',
+            'settings': {
+                'steps': [
+                    {'type': 'EMAIL', 'subject': 'Email subject', 'body': 'Email body'},
+                    {'type': 'SMS', 'body': 'SMS body', 'delay_value': 5, 'delay_unit': 'minutes'},
+                    {'type': 'WHATSAPP', 'body': 'WhatsApp body', 'delay_value': 2, 'delay_unit': 'hours'},
+                    {'type': 'LINKEDIN', 'description': 'Send LinkedIn connection'},
+                    {'type': 'WAIT', 'delay_value': 1, 'delay_unit': 'days'},
+                    {'type': 'MANUAL', 'description': 'Review lead manually'},
+                    {'type': 'CONDITION_OPEN', 'condition_time': '3 days'},
+                    {'type': 'CONDITION_REPLY', 'condition_time': '1 week'},
+                    {'type': 'CONDITION_CLICK', 'condition_time': 'not-a-valid-value'},
+                ],
+            },
+        }
+
+        response = self.client.post('/api/v1/campaigns/', payload, format='json')
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+
+        campaign = Campaign.objects.get(id=response.data['id'])
+        steps = list(campaign.steps.order_by('step_order'))
+        self.assertEqual(len(steps), 9)
+
+        expected = [
+            ('EMAIL', 0, 'Email subject', 'Email body'),
+            ('SMS', 5, '', 'SMS body'),
+            ('WHATSAPP', 120, '', 'WhatsApp body'),
+            ('LINKEDIN', 0, '', 'Send LinkedIn connection'),
+            ('WAIT', 1440, '', ''),
+            ('MANUAL', 0, '', 'Review lead manually'),
+            ('CONDITION_OPEN', 4320, '', ''),
+            ('CONDITION_REPLY', 10080, '', ''),
+            ('CONDITION_CLICK', 1440, '', ''),
+        ]
+        for index, (channel_type, delay_minutes, subject, body) in enumerate(expected):
+            with self.subTest(step_order=index + 1, channel_type=channel_type):
+                self.assertEqual(steps[index].channel_type, channel_type)
+                self.assertEqual(steps[index].delay_minutes, delay_minutes)
+                self.assertEqual(steps[index].template_subject or '', subject)
+                self.assertEqual(steps[index].template_body or '', body)
+
+    def test_personalize_email_replaces_custom_variables(self):
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='custom-vars@acme.test',
+            first_name='Casey',
+            custom_variables={
+                'industry': 'SaaS',
+                'meeting_time': '10:30 AM',
+            },
+        )
+
+        subject, body = personalize_email(
+            'Hello {{firstName}} from {{industry}}',
+            'Can we talk at {{meeting_time}}?',
+            lead,
+        )
+
+        self.assertEqual(subject, 'Hello Casey from SaaS')
+        self.assertEqual(body, 'Can we talk at 10:30 AM?')
+
+    @override_settings(AI_PROVIDER='ollama', OLLAMA_BASE_URL='http://ollama.test:11434', OLLAMA_MODEL='test-model')
+    def test_personalize_email_uses_ollama_provider(self):
+        lead = Lead.objects.create(organization=self.organization, email='ollama@acme.test',
+                                   first_name='Casey', company='Acme')
+        ollama_reply = {'message': {'content': '{"subject": "Idea for Acme", "body": "Hi {{firstName}}, tailored."}'}}
+
+        with patch('campaigns.ai.requests.post') as post:
+            post.return_value.json.return_value = ollama_reply
+            subject, body = personalize_email('Hello {{firstName}}', 'Generic body', lead)
+
+        self.assertEqual(subject, 'Idea for Acme')
+        self.assertEqual(body, 'Hi Casey, tailored.')
+        self.assertEqual(post.call_args.args[0], 'http://ollama.test:11434/api/chat')
+        self.assertEqual(post.call_args.kwargs['json']['model'], 'test-model')
+
+    @override_settings(AI_PROVIDER='ollama', OLLAMA_BASE_URL='http://ollama.test:11434')
+    def test_personalize_email_rejects_placeholders_and_falls_back(self):
+        lead = Lead.objects.create(organization=self.organization, email='guard@acme.test', first_name='Casey')
+        bad = {'message': {'content': '{"subject": "Hi", "body": "Hi Casey, from [Your Company Name]\\nBest,\\nKuldeep"}'}}
+
+        with patch('campaigns.ai.requests.post') as post:
+            post.return_value.json.return_value = bad
+            subject, body = personalize_email('Hello {{firstName}}', 'Body\nBest,\nKuldeep', lead)
+
+        self.assertEqual(post.call_count, 2)  # one retry
+        self.assertEqual((subject, body), ('Hello Casey', 'Body\nBest,\nKuldeep'))
+
+    @override_settings(AI_PROVIDER='ollama', OLLAMA_BASE_URL='http://ollama.test:11434')
+    def test_personalize_email_rejects_lost_sign_off(self):
+        lead = Lead.objects.create(organization=self.organization, email='signoff@acme.test', first_name='Casey')
+        bad = {'message': {'content': '{"subject": "Hi", "body": "Hi Casey, tailored text."}'}}
+
+        with patch('campaigns.ai.requests.post') as post:
+            post.return_value.json.return_value = bad
+            _, body = personalize_email('Hello', 'Body\nBest,\nKuldeep', lead)
+
+        self.assertEqual(body, 'Body\nBest,\nKuldeep')
+
+    @override_settings(AI_PROVIDER='ollama', OLLAMA_BASE_URL='http://ollama.test:11434')
+    def test_personalize_email_converts_bracket_placeholders_to_merge_tags(self):
+        lead = Lead.objects.create(organization=self.organization, email='brackets@acme.test',
+                                   first_name='Casey', company='Acme')
+        reply = {'message': {'content': '{"subject": "Idea for [Company]", "body": "Hi [FirstName],\\nBest,\\nKuldeep"}'}}
+
+        with patch('campaigns.ai.requests.post') as post:
+            post.return_value.json.return_value = reply
+            subject, body = personalize_email('Hello', 'Body\nBest,\nKuldeep', lead)
+
+        self.assertEqual(subject, 'Idea for Acme')
+        self.assertEqual(body, 'Hi Casey,\nBest,\nKuldeep')
+
+    @override_settings(AI_PROVIDER='ollama', OLLAMA_BASE_URL='http://ollama.test:11434')
+    def test_personalize_email_falls_back_when_ollama_is_down(self):
+        lead = Lead.objects.create(organization=self.organization, email='down@acme.test', first_name='Casey')
+
+        with patch('campaigns.ai.requests.post', side_effect=ConnectionError('refused')):
+            subject, body = personalize_email('Hello {{firstName}}', 'Body for {{firstName}}', lead)
+
+        self.assertEqual((subject, body), ('Hello Casey', 'Body for Casey'))
+
+    @override_settings(AI_PROVIDER='ollama', OLLAMA_BASE_URL='http://ollama.test:11434')
+    def test_personalize_email_respects_org_ai_toggle(self):
+        self.organization.enable_ai_personalization = False
+        self.organization.save()
+        lead = Lead.objects.create(organization=self.organization, email='off@acme.test', first_name='Casey')
+
+        with patch('campaigns.ai.requests.post') as post:
+            subject, _ = personalize_email('Hello {{firstName}}', 'Body', lead)
+
+        post.assert_not_called()
+        self.assertEqual(subject, 'Hello Casey')
+
+    def _mock_gemini_module(self):
+        google_module = MagicMock()
+        google_module.__path__ = []
+        gemini_module = MagicMock()
+        gemini_module.GenerativeModel.return_value.generate_content.return_value.text = (
+            '{"subject": "Tailored subject", "body": "Personalized body"}'
+        )
+        google_module.generativeai = gemini_module
+        return google_module, gemini_module
+
+    def test_personalize_email_uses_org_gemini_key_without_global_key(self):
+        self.organization.gemini_api_key = 'organization-gemini-key'
+        self.organization.save(update_fields=['gemini_api_key'])
+        lead = Lead.objects.create(organization=self.organization, email='org-key@acme.test')
+
+        google_module, gemini_module = self._mock_gemini_module()
+        with self.settings(AI_PROVIDER='none', GEMINI_API_KEY=''):
+            with patch.dict('sys.modules', {
+                'google': google_module,
+                'google.generativeai': gemini_module,
+            }):
+                subject, body = personalize_email('Generic subject', 'Generic body', lead)
+
+        self.assertEqual((subject, body), ('Tailored subject', 'Personalized body'))
+        gemini_module.configure.assert_called_once_with(api_key='organization-gemini-key')
+        gemini_module.GenerativeModel.assert_called_once()
+
+    def test_personalize_email_prefers_org_gemini_key_over_global_key(self):
+        self.organization.gemini_api_key = 'organization-gemini-key'
+        self.organization.save(update_fields=['gemini_api_key'])
+        lead = Lead.objects.create(organization=self.organization, email='org-override@acme.test')
+
+        google_module, gemini_module = self._mock_gemini_module()
+        with self.settings(AI_PROVIDER='gemini', GEMINI_API_KEY='global-gemini-key'):
+            with patch.dict('sys.modules', {
+                'google': google_module,
+                'google.generativeai': gemini_module,
+            }):
+                subject, body = personalize_email('Generic subject', 'Generic body', lead)
+
+        self.assertEqual((subject, body), ('Tailored subject', 'Personalized body'))
+        gemini_module.configure.assert_called_once_with(api_key='organization-gemini-key')
+
+    def test_personalize_email_respects_disabled_org_toggle_with_global_gemini(self):
+        self.organization.gemini_api_key = 'organization-gemini-key'
+        self.organization.enable_ai_personalization = False
+        self.organization.save(update_fields=['gemini_api_key', 'enable_ai_personalization'])
+        lead = Lead.objects.create(organization=self.organization, email='disabled-ai@acme.test')
+
+        google_module, gemini_module = self._mock_gemini_module()
+        with self.settings(AI_PROVIDER='gemini', GEMINI_API_KEY='global-gemini-key'):
+            with patch.dict('sys.modules', {
+                'google': google_module,
+                'google.generativeai': gemini_module,
+            }):
+                subject, body = personalize_email('Generic subject', 'Generic body', lead)
+
+        self.assertEqual((subject, body), ('Generic subject', 'Generic body'))
+        gemini_module.configure.assert_not_called()
+        gemini_module.GenerativeModel.assert_not_called()
+
+    def test_process_active_leads_advances_all_non_email_step_types(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='All non-email step flow',
+            status='ACTIVE',
+        )
+        sms_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='SMS',
+            delay_minutes=0,
+            template_body='SMS',
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='WHATSAPP',
+            delay_minutes=0,
+            template_body='WhatsApp',
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=3,
+            channel_type='LINKEDIN',
+            delay_minutes=0,
+            template_body='LinkedIn',
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=4,
+            channel_type='WAIT',
+            delay_minutes=0,
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=5,
+            channel_type='MANUAL',
+            delay_minutes=0,
+            template_body='Manual task',
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=6,
+            channel_type='CONDITION_OPEN',
+            delay_minutes=0,
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=7,
+            channel_type='CONDITION_CLICK',
+            delay_minutes=0,
+        )
+        email_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=8,
+            channel_type='EMAIL',
+            delay_minutes=5,
+            template_subject='Final step',
+            template_body='Email',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='all-types@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=sms_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+            last_opened_at=timezone.now(),
+            last_clicked_at=timezone.now(),
+        )
+
+        now = timezone.now()
+        with patch('campaigns.tasks.send_email_step.delay') as mocked_delay:
+            processed = process_active_leads_once(now=now)
+
+        self.assertEqual(processed, 1)
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.current_step_id, email_step.id)
+        self.assertEqual(campaign_lead.status, 'ACTIVE')
+        self.assertGreaterEqual(campaign_lead.next_execution_time, now + timedelta(minutes=5))
+        mocked_delay.assert_not_called()
+
+    def test_sms_and_call_steps_are_reminders_for_leads_with_phone(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='SMS and call reminders',
+            status='ACTIVE',
+        )
+        call_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='CALL',
+            delay_minutes=0,
+            template_body='Call {{first_name}}',
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='SMS',
+            delay_minutes=0,
+            template_body='Hi {{first_name}}',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='phone@acme.test',
+            first_name='Pat',
+            phone='+15550100',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=call_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+
+        process_active_leads_once(now=timezone.now())
+
+        campaign_lead.refresh_from_db()
+        campaign.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'FINISHED')
+        self.assertIsNone(campaign_lead.current_step_id)
+        self.assertEqual(campaign.status, 'COMPLETED')
+
+    def test_launch_processing_uses_fresh_steps_after_sequence_resync(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Fresh step cache flow',
+            status='ACTIVE',
+            settings={'steps': [{'type': 'WAIT'}]},
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Old',
+            template_body='Old',
+        )
+
+        # Warm step lookup first, then resync sequence to mimic builder save flow.
+        _get_campaign_steps(campaign)
+        SequenceStep.objects.filter(campaign=campaign).delete()
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='WAIT',
+            delay_minutes=0,
+        )
+
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='fresh-steps@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            status='ENROLLED',
+        )
+
+        processed = process_active_leads_once(now=timezone.now())
+        self.assertEqual(processed, 1)
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'FINISHED')
+        self.assertIsNone(campaign_lead.current_step)
+
+    def test_process_active_leads_advances_non_email_steps(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Non-email flow',
+            status='ACTIVE',
+        )
+        wait_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='WAIT',
+            delay_minutes=0,
+        )
+        email_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='EMAIL',
+            delay_minutes=30,
+            template_subject='Hello',
+            template_body='Hi there',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='lead@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=wait_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+
+        process_active_leads()
+        campaign_lead.refresh_from_db()
+
+        self.assertEqual(campaign_lead.current_step_id, email_step.id)
+        self.assertEqual(campaign_lead.status, 'ACTIVE')
+        self.assertGreaterEqual(campaign_lead.next_execution_time, timezone.now() + timedelta(minutes=29))
+
+    def test_delayed_wait_step_progresses_to_next_email_when_due(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Email wait email',
+            status='ACTIVE',
+        )
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='delay-sender@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign.connected_account = account
+        campaign.save(update_fields=['connected_account'])
+        first_email = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='First',
+            template_body='First body',
+        )
+        wait_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='WAIT',
+            delay_minutes=2,
+        )
+        second_email = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=3,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Second',
+            template_body='Second body',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='delay-flow@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=first_email,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(seconds=1),
+        )
+
+        with patch('campaigns.tasks.send_email_step.delay', side_effect=lambda cid, sid: send_email_step(cid, sid)):
+            with patch('campaigns.tasks.send_gmail', side_effect=['msg-1', 'msg-2']):
+                now = timezone.now()
+                process_active_leads_once(now=now)
+                campaign_lead.refresh_from_db()
+                self.assertEqual(campaign_lead.current_step_id, wait_step.id)
+                self.assertEqual(campaign_lead.status, 'ACTIVE')
+                self.assertEqual(campaign_lead.last_sent_message_id, 'msg-1')
+
+                process_active_leads_once(now=now + timedelta(minutes=1))
+                campaign_lead.refresh_from_db()
+                self.assertEqual(campaign_lead.current_step_id, wait_step.id)
+                self.assertEqual(campaign_lead.last_sent_message_id, 'msg-1')
+
+                future_now = now + timedelta(minutes=2, seconds=1)
+                with patch('campaigns.tasks.timezone.now', return_value=future_now):
+                    process_active_leads_once(now=future_now)
+                    campaign_lead.refresh_from_db()
+                    if campaign_lead.status != 'FINISHED':
+                        self.assertEqual(campaign_lead.current_step_id, second_email.id)
+                        process_active_leads_once(now=future_now)
+                        campaign_lead.refresh_from_db()
+                self.assertEqual(campaign_lead.status, 'FINISHED')
+                self.assertEqual(campaign_lead.last_sent_message_id, 'msg-2')
+
+    def test_campaign_auto_completes_when_all_enrolled_leads_finish(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Auto-complete flow',
+            status='ACTIVE',
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='MANUAL',
+            delay_minutes=0,
+            template_body='Do a manual task',
+        )
+
+        lead_one = Lead.objects.create(
+            organization=self.organization,
+            email='auto1@acme.test',
+        )
+        lead_two = Lead.objects.create(
+            organization=self.organization,
+            email='auto2@acme.test',
+        )
+        CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead_one,
+            status='ENROLLED',
+        )
+        CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead_two,
+            status='ENROLLED',
+        )
+
+        processed = process_active_leads_once(now=timezone.now())
+        self.assertEqual(processed, 2)
+
+        campaign.refresh_from_db()
+        self.assertEqual(campaign.status, 'COMPLETED')
+        self.assertFalse(
+            CampaignLead.objects.filter(campaign=campaign).exclude(status='FINISHED').exists()
+        )
+
+    def test_process_active_leads_queues_email_steps(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Email flow',
+            status='ACTIVE',
+        )
+        email_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='Hi there',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='lead2@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=email_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+
+        with patch('campaigns.tasks.send_email_step.delay') as mocked_delay:
+            process_active_leads()
+            mocked_delay.assert_called_once_with(campaign_lead.id, email_step.id)
+
+    def test_create_campaign_rejects_connected_account_not_owned_by_current_user(self):
+        teammate = User.objects.create_user(
+            email='teammate@acme.test',
+            password='StrongPass123!',
+            organization=self.organization,
+            role='USER',
+        )
+        teammate_account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=teammate,
+            email_address='teammate@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+
+        payload = {
+            'name': 'Unauthorized sender',
+            'status': 'DRAFT',
+            'settings': {'steps': []},
+            'connected_account_id': str(teammate_account.id),
+        }
+        response = self.client.post('/api/v1/campaigns/', payload, format='json')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('connected_account_id', response.data)
+
+    def test_connected_accounts_endpoint_returns_only_current_user_accounts(self):
+        teammate = User.objects.create_user(
+            email='teammate2@acme.test',
+            password='StrongPass123!',
+            organization=self.organization,
+            role='USER',
+        )
+        mine = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='owner@acme.test',
+            provider='GOOGLE',
+            access_token='token1',
+            refresh_token='refresh1',
+        )
+        ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=teammate,
+            email_address='teammate2@acme.test',
+            provider='GOOGLE',
+            access_token='token2',
+            refresh_token='refresh2',
+        )
+
+        response = self.client.get('/api/v1/connected-accounts/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.data), 1)
+        self.assertEqual(response.data[0]['id'], str(mine.id))
+
+    def test_send_email_step_does_not_advance_when_gmail_send_fails(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Send failure flow',
+            status='ACTIVE',
+        )
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='sender@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign.connected_account = account
+        campaign.save(update_fields=['connected_account'])
+
+        email_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='Hi there',
+        )
+        second_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='WAIT',
+            delay_minutes=10,
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='lead3@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=email_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+
+        with patch('campaigns.tasks.send_gmail', side_effect=Exception('gmail disabled')):
+            send_email_step(campaign_lead.id, email_step.id)
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.current_step_id, email_step.id)
+        self.assertNotEqual(campaign_lead.current_step_id, second_step.id)
+        self.assertEqual(campaign_lead.status, 'ACTIVE')
+        self.assertIsNone(campaign_lead.last_sent_message_id)
+        self.assertGreater(campaign_lead.next_execution_time, timezone.now())
+
+    def test_condition_reply_step_stops_sequence_when_reply_detected(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Condition reply flow',
+            status='ACTIVE',
+        )
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='sender-condition@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign.connected_account = account
+        campaign.save(update_fields=['connected_account'])
+
+        condition_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='CONDITION_REPLY',
+            delay_minutes=0,
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Should not send',
+            template_body='x',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='condition-lead@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=condition_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+            last_sent_message_id='mid-123',
+        )
+
+        with patch('campaigns.tasks.check_for_replies', return_value={'mid-123': 'thanks'}):
+            process_active_leads_once(now=timezone.now())
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'REPLIED')
+        self.assertIsNone(campaign_lead.current_step)
+        self.assertIsNone(campaign_lead.next_execution_time)
+
+    def test_condition_reply_routes_to_yes_branch_when_configured(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Condition reply yes branch',
+            status='ACTIVE',
+            settings={
+                'stop_on_reply': False,
+                'steps': [
+                    {'type': 'CONDITION_REPLY', 'condition_time': '1 day'},
+                    {'type': 'EMAIL', 'subject': 'No path', 'body': 'no', 'condition_branch': 'no', 'condition_parent_index': 0},
+                    {'type': 'EMAIL', 'subject': 'Yes path', 'body': 'yes', 'condition_branch': 'yes', 'condition_parent_index': 0},
+                ]
+            },
+        )
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='sender-condition-yes@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign.connected_account = account
+        campaign.save(update_fields=['connected_account'])
+
+        condition_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='CONDITION_REPLY',
+            delay_minutes=0,
+        )
+        no_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='No path',
+            template_body='no',
+        )
+        yes_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=3,
+            channel_type='EMAIL',
+            delay_minutes=1,
+            template_subject='Yes path',
+            template_body='yes',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='condition-yes@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=condition_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+            last_sent_message_id='yes-mid-123',
+        )
+
+        with patch('campaigns.tasks.check_for_replies', return_value={'yes-mid-123': 'thanks'}):
+            process_active_leads_once(now=timezone.now())
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'ACTIVE')
+        self.assertEqual(campaign_lead.current_step_id, yes_step.id)
+        self.assertNotEqual(campaign_lead.current_step_id, no_step.id)
+        self.assertGreaterEqual(campaign_lead.next_execution_time, timezone.now())
+        self.assertIsNotNone(campaign_lead.last_replied_at)
+
+    def test_condition_reply_routes_to_no_branch_and_skips_yes_branch(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Condition reply no branch',
+            status='ACTIVE',
+            settings={
+                'steps': [
+                    {'type': 'CONDITION_REPLY', 'condition_time': '1 day'},
+                    {'type': 'EMAIL', 'subject': 'No path', 'body': 'no', 'condition_branch': 'no', 'condition_parent_index': 0},
+                    {'type': 'EMAIL', 'subject': 'Yes path', 'body': 'yes', 'condition_branch': 'yes', 'condition_parent_index': 0},
+                ]
+            },
+        )
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='sender-condition-no@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign.connected_account = account
+        campaign.save(update_fields=['connected_account'])
+
+        condition_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='CONDITION_REPLY',
+            delay_minutes=0,
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='No path',
+            template_body='no',
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=3,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Yes path',
+            template_body='yes',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='condition-no@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=condition_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+            last_sent_message_id='no-mid-123',
+        )
+
+        with patch('campaigns.tasks.send_email_step.delay', side_effect=lambda cid, sid: send_email_step(cid, sid)):
+            with patch('campaigns.tasks.check_for_replies', return_value={}):
+                with patch('campaigns.tasks.send_gmail', return_value='no-path-msg') as mocked_send:
+                    process_active_leads_once(now=timezone.now())
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'FINISHED')
+        self.assertEqual(campaign_lead.last_sent_message_id, 'no-path-msg')
+        self.assertEqual(mocked_send.call_count, 1)
+        self.assertEqual(mocked_send.call_args[0][2], 'No path')
+
+    def test_condition_reply_finishes_when_no_reply_and_no_no_branch(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Condition reply no-no-branch',
+            status='ACTIVE',
+            settings={
+                'steps': [
+                    {'type': 'CONDITION_REPLY', 'condition_time': '1 day'},
+                    {'type': 'EMAIL', 'subject': 'Yes path', 'body': 'yes', 'condition_branch': 'yes', 'condition_parent_index': 0},
+                ]
+            },
+        )
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='sender-condition-nobranch@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign.connected_account = account
+        campaign.save(update_fields=['connected_account'])
+
+        condition_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='CONDITION_REPLY',
+            delay_minutes=0,
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Yes path',
+            template_body='yes',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='condition-nobranch@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=condition_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+            last_sent_message_id='nobranch-mid-123',
+        )
+
+        with patch('campaigns.tasks.check_for_replies', return_value={}):
+            process_active_leads_once(now=timezone.now())
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'FINISHED')
+        self.assertIsNone(campaign_lead.current_step_id)
+
+    def test_condition_open_waits_for_window_before_routing_to_no_branch(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Condition open wait flow',
+            status='ACTIVE',
+            settings={
+                'steps': [
+                    {'type': 'CONDITION_OPEN', 'condition_time': '1 day'},
+                    {'type': 'EMAIL', 'subject': 'No path', 'body': 'no', 'condition_branch': 'no', 'condition_parent_index': 0},
+                ]
+            },
+        )
+        condition_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='CONDITION_OPEN',
+            delay_minutes=1440,
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='No path',
+            template_body='no',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='condition-open@acme.test',
+        )
+        next_check = timezone.now() + timedelta(hours=1)
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=condition_step,
+            status='ACTIVE',
+            next_execution_time=next_check,
+        )
+
+        _execute_condition_event_step(campaign_lead, condition_step, event_detected=False, now=timezone.now())
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.current_step_id, condition_step.id)
+        self.assertEqual(campaign_lead.status, 'ACTIVE')
+        self.assertEqual(campaign_lead.next_execution_time, next_check)
+
+    def test_condition_click_waits_for_window_before_routing_to_no_branch(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Condition click wait flow',
+            status='ACTIVE',
+            settings={
+                'steps': [
+                    {'type': 'CONDITION_CLICK', 'condition_time': '1 day'},
+                    {'type': 'EMAIL', 'subject': 'No path', 'body': 'no', 'condition_branch': 'no', 'condition_parent_index': 0},
+                ]
+            },
+        )
+        condition_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='CONDITION_CLICK',
+            delay_minutes=1440,
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='No path',
+            template_body='no',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='condition-click@acme.test',
+        )
+        next_check = timezone.now() + timedelta(hours=1)
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=condition_step,
+            status='ACTIVE',
+            next_execution_time=next_check,
+        )
+
+        _execute_condition_event_step(campaign_lead, condition_step, event_detected=False, now=timezone.now())
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.current_step_id, condition_step.id)
+        self.assertEqual(campaign_lead.status, 'ACTIVE')
+        self.assertEqual(campaign_lead.next_execution_time, next_check)
+
+    def _create_reply_setting_case(self, name, email, stop_on_reply):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name=name,
+            status='ACTIVE',
+            settings={'stop_on_reply': stop_on_reply},
+        )
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address=f'{name.lower().replace(" ", "-")}@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign.connected_account = account
+        campaign.save(update_fields=['connected_account'])
+        step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='WAIT',
+            delay_minutes=30,
+        )
+        lead = Lead.objects.create(organization=self.organization, email=email)
+        scheduled_at = timezone.now() + timedelta(minutes=20)
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=scheduled_at,
+            last_sent_message_id=f'{name.lower().replace(" ", "-")}-message',
+        )
+        return campaign_lead, step, scheduled_at
+
+    @override_settings(ENABLE_AUTO_REPLY_DETECTION=True)
+    def test_poll_replies_respects_stop_on_reply_true(self):
+        campaign_lead, _, _ = self._create_reply_setting_case(
+            'Poll stops on reply',
+            'poll-stop-true@acme.test',
+            True,
+        )
+        message_id = campaign_lead.last_sent_message_id
+        with patch('campaigns.tasks.check_for_replies', return_value={message_id: 'replied'}):
+            poll_gmail_for_replies()
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'REPLIED')
+        self.assertIsNone(campaign_lead.current_step_id)
+        self.assertIsNone(campaign_lead.next_execution_time)
+        self.assertIsNotNone(campaign_lead.last_replied_at)
+
+    @override_settings(ENABLE_AUTO_REPLY_DETECTION=True)
+    def test_poll_replies_preserves_schedule_when_stop_on_reply_false(self):
+        campaign_lead, step, scheduled_at = self._create_reply_setting_case(
+            'Poll continues on reply',
+            'poll-stop-false@acme.test',
+            False,
+        )
+        message_id = campaign_lead.last_sent_message_id
+        with patch('campaigns.tasks.check_for_replies', return_value={message_id: 'replied'}):
+            poll_gmail_for_replies()
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'ACTIVE')
+        self.assertEqual(campaign_lead.current_step_id, step.id)
+        self.assertEqual(campaign_lead.next_execution_time, scheduled_at)
+        self.assertIsNotNone(campaign_lead.last_replied_at)
+
+    def test_email_webhook_respects_stop_on_reply_true(self):
+        campaign_lead, _, _ = self._create_reply_setting_case(
+            'Webhook stops on reply',
+            'webhook-stop-true@acme.test',
+            True,
+        )
+        response = self._post_webhook({
+            'event': 'reply',
+            'email': 'webhook-stop-true@acme.test',
+            'message_id': campaign_lead.last_sent_message_id,
+        })
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'REPLIED')
+        self.assertIsNone(campaign_lead.current_step_id)
+        self.assertIsNone(campaign_lead.next_execution_time)
+        self.assertIsNotNone(campaign_lead.last_replied_at)
+
+    def test_email_webhook_preserves_schedule_when_stop_on_reply_false(self):
+        campaign_lead, step, scheduled_at = self._create_reply_setting_case(
+            'Webhook continues on reply',
+            'webhook-stop-false@acme.test',
+            False,
+        )
+        response = self._post_webhook({
+            'event': 'reply',
+            'email': 'webhook-stop-false@acme.test',
+            'message_id': campaign_lead.last_sent_message_id,
+        })
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'ACTIVE')
+        self.assertEqual(campaign_lead.current_step_id, step.id)
+        self.assertEqual(campaign_lead.next_execution_time, scheduled_at)
+        self.assertIsNotNone(campaign_lead.last_replied_at)
+
+    def test_email_webhook_routes_reply_to_yes_branch_before_stop_setting(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Webhook reply yes branch',
+            status='ACTIVE',
+            settings={
+                'stop_on_reply': True,
+                'steps': [
+                    {'type': 'CONDITION_REPLY', 'condition_time': '1 day'},
+                    {
+                        'type': 'EMAIL',
+                        'subject': 'No path',
+                        'body': 'no',
+                        'condition_branch': 'no',
+                        'condition_parent_index': 0,
+                    },
+                    {
+                        'type': 'EMAIL',
+                        'subject': 'Yes path',
+                        'body': 'yes',
+                        'condition_branch': 'yes',
+                        'condition_parent_index': 0,
+                    },
+                ],
+            },
+        )
+        condition_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='CONDITION_REPLY',
+            delay_minutes=0,
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='No path',
+            template_body='no',
+        )
+        yes_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=3,
+            channel_type='EMAIL',
+            delay_minutes=15,
+            template_subject='Yes path',
+            template_body='yes',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='webhook-yes-branch@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=condition_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() + timedelta(minutes=5),
+            last_sent_message_id='webhook-yes-branch-message',
+        )
+
+        response = self._post_webhook({
+            'event': 'reply',
+            'email': 'webhook-yes-branch@acme.test',
+            'message_id': 'webhook-yes-branch-message',
+        })
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'ACTIVE')
+        self.assertEqual(campaign_lead.current_step_id, yes_step.id)
+        self.assertIsNotNone(campaign_lead.last_replied_at)
+
+    def test_condition_reply_continues_when_stop_on_reply_false_without_yes_branch(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Condition reply continues',
+            status='ACTIVE',
+            settings={
+                'stop_on_reply': False,
+                'steps': [
+                    {'type': 'CONDITION_REPLY'},
+                    {
+                        'type': 'EMAIL',
+                        'subject': 'No path',
+                        'body': 'no',
+                        'condition_branch': 'no',
+                        'condition_parent_index': 0,
+                    },
+                    {'type': 'WAIT', 'delay_value': 15, 'delay_unit': 'minutes'},
+                ],
+            },
+        )
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='condition-continue-sender@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign.connected_account = account
+        campaign.save(update_fields=['connected_account'])
+        condition_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='CONDITION_REPLY',
+            delay_minutes=0,
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='No path',
+            template_body='no',
+        )
+        next_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=3,
+            channel_type='WAIT',
+            delay_minutes=15,
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='condition-continue@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=condition_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+            last_sent_message_id='condition-continue-message',
+        )
+
+        with patch(
+            'campaigns.tasks.check_for_replies',
+            return_value={'condition-continue-message': 'replied'},
+        ):
+            _execute_condition_reply_step(campaign_lead, condition_step, now=timezone.now())
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'ACTIVE')
+        self.assertEqual(campaign_lead.current_step_id, next_step.id)
+        self.assertGreater(campaign_lead.next_execution_time, timezone.now())
+        self.assertIsNotNone(campaign_lead.last_replied_at)
+
+
+    @override_settings(ENABLE_AUTO_REPLY_DETECTION=True)
+    def test_poll_replies_defers_terminal_status_when_reply_yes_branch_exists(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Reply polling defer branch',
+            status='ACTIVE',
+            settings={
+                'steps': [
+                    {'type': 'EMAIL', 'subject': 'First', 'body': 'x'},
+                    {'type': 'CONDITION_REPLY', 'condition_time': '1 day'},
+                    {'type': 'EMAIL', 'subject': 'Yes path', 'body': 'yes', 'condition_branch': 'yes', 'condition_parent_index': 1},
+                ]
+            },
+        )
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='sender-poll-branch@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign.connected_account = account
+        campaign.save(update_fields=['connected_account'])
+
+        condition_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=2,
+            channel_type='CONDITION_REPLY',
+            delay_minutes=0,
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='poll-branch@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=condition_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() + timedelta(hours=1),
+            last_sent_message_id='poll-mid-123',
+        )
+
+        with patch('campaigns.tasks.check_for_replies', return_value={'poll-mid-123': 'replied'}):
+            poll_gmail_for_replies()
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'ACTIVE')
+
+    @override_settings(ENABLE_AUTO_REPLY_DETECTION=True)
+    def test_poll_replies_handles_finished_leads(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Reply polling finished',
+            status='COMPLETED',
+        )
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='sender-finished@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign.connected_account = account
+        campaign.save(update_fields=['connected_account'])
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='finished-lead@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            status='FINISHED',
+            last_sent_message_id='finished-mid',
+        )
+
+        with patch('campaigns.tasks.check_for_replies', return_value={'finished-mid': 'replied'}):
+            poll_gmail_for_replies()
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'REPLIED')
+
+    @override_settings(ENABLE_AUTO_BOUNCE_DETECTION=True)
+    def test_check_imap_bounces_marks_matching_campaign_lead_bounced(self):
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='sender-bounce@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Bounce polling flow',
+            status='ACTIVE',
+            connected_account=account,
+        )
+        step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='World',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='bounced-lead@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() + timedelta(minutes=10),
+            last_sent_message_id='sent-mid-1',
+        )
+
+        with patch(
+            'campaigns.tasks.find_gmail_bounce_candidates',
+            return_value=[{'message_id': 'bounce-1', 'failed_recipients': ['bounced-lead@acme.test']}],
+        ) as mocked_find:
+            with patch('campaigns.tasks.mark_gmail_message_as_read') as mocked_mark_read:
+                with patch('campaigns.tasks.notify_email_bounced') as mocked_notify:
+                    result = check_imap_bounces()
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'BOUNCED')
+        self.assertIsNone(campaign_lead.current_step)
+        self.assertIsNone(campaign_lead.next_execution_time)
+        self.assertIn('marked 1 campaign leads as BOUNCED', result)
+        mocked_find.assert_called_once_with(account)
+        mocked_mark_read.assert_called_once_with(account, 'bounce-1')
+        mocked_notify.assert_called_once_with(self.organization.id, 'bounced-lead@acme.test')
+
+    @override_settings(ENABLE_AUTO_BOUNCE_DETECTION=True)
+    def test_check_imap_bounces_marks_unmatched_message_as_read(self):
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='sender-unmatched@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Bounce unmatched flow',
+            status='ACTIVE',
+            connected_account=account,
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='World',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='safe-lead@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            status='ACTIVE',
+            last_sent_message_id='sent-mid-2',
+        )
+
+        with patch(
+            'campaigns.tasks.find_gmail_bounce_candidates',
+            return_value=[{'message_id': 'bounce-404', 'failed_recipients': ['missing@acme.test']}],
+        ):
+            with patch('campaigns.tasks.mark_gmail_message_as_read') as mocked_mark_read:
+                with patch('campaigns.tasks.notify_email_bounced') as mocked_notify:
+                    result = check_imap_bounces()
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'ACTIVE')
+        self.assertIn('marked 0 campaign leads as BOUNCED', result)
+        mocked_mark_read.assert_called_once_with(account, 'bounce-404')
+        mocked_notify.assert_not_called()
+
+    @override_settings(ENABLE_AUTO_BOUNCE_DETECTION=True)
+    def test_check_imap_bounces_supports_custom_imap_accounts(self):
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='custom-bounce@acme.test',
+            provider='CUSTOM',
+            smtp_host='smtp.acme.test',
+            smtp_port=587,
+            smtp_username='smtp-user',
+            smtp_password='smtp-pass',
+            smtp_use_tls=True,
+            smtp_use_ssl=False,
+            imap_host='imap.acme.test',
+            imap_port=993,
+            imap_username='imap-user',
+            imap_password='imap-pass',
+            imap_use_ssl=True,
+        )
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Custom bounce polling flow',
+            status='ACTIVE',
+            connected_account=account,
+        )
+        step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='World',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='custom-bounced@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() + timedelta(minutes=10),
+            last_sent_message_id='custom-mid-1',
+        )
+
+        with patch(
+            'campaigns.tasks.find_imap_bounce_candidates',
+            return_value=[{'message_id': 'imap-bounce-1', 'failed_recipients': ['custom-bounced@acme.test']}],
+        ) as mocked_find:
+            with patch('campaigns.tasks.mark_imap_message_as_read') as mocked_mark_read:
+                result = check_imap_bounces()
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'BOUNCED')
+        self.assertIsNone(campaign_lead.current_step)
+        self.assertIn('marked 1 campaign leads as BOUNCED', result)
+        mocked_find.assert_called_once_with(account)
+        mocked_mark_read.assert_called_once_with(account, 'imap-bounce-1')
+
+    @override_settings(ENABLE_AUTO_BOUNCE_DETECTION=True)
+    def test_check_imap_bounces_keeps_message_unread_when_processing_fails(self):
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='sender-processing-error@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Bounce processing error flow',
+            status='ACTIVE',
+            connected_account=account,
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='World',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='error-lead@acme.test',
+        )
+        CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            status='ACTIVE',
+            last_sent_message_id='sent-mid-error',
+        )
+
+        with patch(
+            'campaigns.tasks.find_gmail_bounce_candidates',
+            return_value=[{'message_id': 'bounce-error', 'failed_recipients': ['error-lead@acme.test']}],
+        ):
+            with patch(
+                'campaigns.tasks._mark_matching_account_leads_bounced',
+                side_effect=RuntimeError('db unavailable'),
+            ):
+                with patch('campaigns.tasks.mark_gmail_message_as_read') as mocked_mark_read:
+                    result = check_imap_bounces()
+
+        self.assertIn('marked 0 campaign leads as BOUNCED', result)
+        mocked_mark_read.assert_not_called()
+
+    @override_settings(CELERY_TASK_ALWAYS_EAGER=False)
+    def test_launch_action_activates_campaign_and_triggers_processing(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Launch flow',
+            status='DRAFT',
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='Hello there',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='launchlead@acme.test',
+        )
+        CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            status='ENROLLED',
+        )
+
+        with patch(
+            'campaigns.tasks.process_active_leads_once',
+            return_value=0,
+        ) as mocked_process_once:
+            with patch('campaigns.tasks.process_active_leads.delay') as mocked_delay:
+                response = self.client.post(
+                    f'/api/v1/campaigns/{campaign.id}/launch/',
+                    {},
+                    format='json',
+                )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        campaign.refresh_from_db()
+        self.assertEqual(campaign.status, 'ACTIVE')
+        mocked_process_once.assert_called_once()
+        mocked_delay.assert_called_once()
+
+    def test_enroll_rejects_non_list_lead_ids(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Invalid enrollment payload',
+            status='DRAFT',
+        )
+
+        response = self.client.post(
+            f'/api/v1/campaigns/{campaign.id}/enroll/',
+            {'lead_ids': 'not-a-list'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('lead_ids', response.data['error'])
+        self.assertFalse(CampaignLead.objects.filter(campaign=campaign).exists())
+
+    def test_enroll_rejects_invalid_uuid_before_enrolling_any_leads(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Invalid enrollment UUID',
+            status='DRAFT',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='valid-enrollment@acme.test',
+        )
+
+        response = self.client.post(
+            f'/api/v1/campaigns/{campaign.id}/enroll/',
+            {'lead_ids': [str(lead.id), 'not-a-valid-uuid']},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('lead_ids', response.data['error'])
+        self.assertFalse(CampaignLead.objects.filter(campaign=campaign).exists())
+
+    def test_enroll_rejects_non_string_uuid_values(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Non-string enrollment UUID',
+            status='DRAFT',
+        )
+
+        response = self.client.post(
+            f'/api/v1/campaigns/{campaign.id}/enroll/',
+            {'lead_ids': [123]},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(CampaignLead.objects.filter(campaign=campaign).exists())
+
+    def test_launch_rejects_campaign_without_sequence_steps(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Campaign without steps',
+            status='DRAFT',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='no-steps@acme.test',
+        )
+        CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            status='ENROLLED',
+        )
+
+        with patch('campaigns.tasks.process_active_leads.delay') as mocked_delay:
+            response = self.client.post(
+                f'/api/v1/campaigns/{campaign.id}/launch/',
+                {},
+                format='json',
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('sequence steps', response.data['error'])
+        campaign.refresh_from_db()
+        self.assertEqual(campaign.status, 'DRAFT')
+        mocked_delay.assert_not_called()
+
+    def test_launch_requires_enrolled_leads(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Launch flow empty',
+            status='DRAFT',
+        )
+        SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='Hello there',
+        )
+        response = self.client.post(f'/api/v1/campaigns/{campaign.id}/launch/', {}, format='json')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_pause_action_pauses_active_campaign(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Pause active campaign',
+            status='ACTIVE',
+        )
+
+        response = self.client.post(f'/api/v1/campaigns/{campaign.id}/pause/', {}, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        campaign.refresh_from_db()
+        self.assertEqual(campaign.status, 'PAUSED')
+        self.assertEqual(response.data['status'], 'PAUSED')
+
+    def test_pause_rejects_non_active_campaign(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Pause draft campaign',
+            status='DRAFT',
+        )
+
+        response = self.client.post(f'/api/v1/campaigns/{campaign.id}/pause/', {}, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        campaign.refresh_from_db()
+        self.assertEqual(campaign.status, 'DRAFT')
+
+    @override_settings(CELERY_TASK_ALWAYS_EAGER=False)
+    def test_resume_action_activates_paused_campaign_and_triggers_processing(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Resume paused campaign',
+            status='PAUSED',
+        )
+
+        with patch('campaigns.tasks.process_active_leads.delay') as mocked_delay:
+            response = self.client.post(f'/api/v1/campaigns/{campaign.id}/resume/', {}, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        campaign.refresh_from_db()
+        self.assertEqual(campaign.status, 'ACTIVE')
+        self.assertEqual(response.data['status'], 'ACTIVE')
+        mocked_delay.assert_called_once()
+
+    def test_resume_rejects_non_paused_campaign(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Resume active campaign',
+            status='ACTIVE',
+        )
+
+        response = self.client.post(f'/api/v1/campaigns/{campaign.id}/resume/', {}, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        campaign.refresh_from_db()
+        self.assertEqual(campaign.status, 'ACTIVE')
+
+    def test_condition_time_is_mapped_to_delay_minutes(self):
+        payload = {
+            'name': 'Condition delay mapping',
+            'status': 'DRAFT',
+            'settings': {
+                'steps': [
+                    {'type': 'CONDITION_REPLY', 'condition_time': '2 days'},
+                ],
+            },
+            'steps': [
+                {'type': 'CONDITION_REPLY', 'condition_time': '2 days'},
+            ],
+        }
+        response = self.client.post('/api/v1/campaigns/', payload, format='json')
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        campaign = Campaign.objects.get(id=response.data['id'])
+        step = campaign.steps.first()
+        self.assertIsNotNone(step)
+        self.assertEqual(step.delay_minutes, 2880)
+
+    def test_launch_rejects_sender_account_owned_by_another_user(self):
+        teammate = User.objects.create_user(
+            email='teammate3@acme.test',
+            password='StrongPass123!',
+            organization=self.organization,
+            role='USER',
+        )
+        teammate_account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=teammate,
+            email_address='teammate3@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Launch with foreign sender',
+            status='DRAFT',
+            connected_account=teammate_account,
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='launch-owner-check@acme.test',
+        )
+        CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            status='ENROLLED',
+        )
+
+        response = self.client.post(f'/api/v1/campaigns/{campaign.id}/launch/', {}, format='json')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        campaign.refresh_from_db()
+        self.assertEqual(campaign.status, 'DRAFT')
+
+    @override_settings(CRON_SECRET='tick-secret')
+    def test_cron_tick_rejects_missing_or_wrong_secret(self):
+        self.client.force_authenticate(user=None)
+        for headers in ({}, {'HTTP_X_CRON_SECRET': 'wrong'}):
+            response = self.client.post('/api/v1/cron/tick/', **headers)
+            self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    @override_settings(CRON_SECRET='')
+    def test_cron_tick_disabled_without_configured_secret(self):
+        self.client.force_authenticate(user=None)
+        response = self.client.post('/api/v1/cron/tick/', HTTP_X_CRON_SECRET='')
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    @override_settings(CRON_SECRET='tick-secret')
+    def test_cron_tick_runs_scheduler_with_valid_secret(self):
+        self.client.force_authenticate(user=None)
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            email_address='warming@acme.test',
+            warmup_enabled=True,
+            warmup_start_date=timezone.now().date() - timedelta(days=1),
+            warmup_day=1,
+            daily_send_limit=10,
+        )
+
+        def process_leads(**kwargs):
+            account.refresh_from_db()
+            self.assertEqual(account.warmup_day, 2)
+            self.assertEqual(account.daily_send_limit, 15)
+            return 3
+
+        with patch('campaigns.tasks.process_active_leads_once', side_effect=process_leads) as process, \
+                patch('campaigns.tasks.poll_gmail_for_replies', return_value='0 replies') as replies, \
+                patch('campaigns.tasks.check_imap_bounces', side_effect=RuntimeError('imap down')):
+            response = self.client.post('/api/v1/cron/tick/', HTTP_X_CRON_SECRET='tick-secret')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        process.assert_called_once()
+        replies.assert_called_once()
+        self.assertEqual(response.data['warmup'], 1)
+        self.assertEqual(response.data['processed_leads'], 3)
+        self.assertEqual(response.data['replies'], '0 replies')
+        self.assertIn('imap down', response.data['bounces'])
+
+    def test_email_webhook_logs_processing_errors(self):
+        with patch('campaigns.views.CampaignLead.objects.filter', side_effect=RuntimeError('boom')):
+            with self.assertLogs('campaigns.views', level='ERROR') as logs:
+                response = self._post_webhook({'event': 'open', 'email': 'lead@acme.test'})
+
+        self.assertEqual(
+            response.status_code, 
+            status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+        self.assertTrue(
+            any('Webhook processing error for event=open email=lead@acme.test' in entry for entry in logs.output)
+        )
+
+    def test_email_webhook_normalizes_recipient_email(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Webhook recipient matching',
+            status='ACTIVE',
+        )
+        events = (
+            ('open', 'last_opened_at', 'ACTIVE'),
+            ('click', 'last_clicked_at', 'ACTIVE'),
+            ('reply', 'last_replied_at', 'REPLIED'),
+            ('bounce', None, 'BOUNCED'),
+        )
+
+        for event, timestamp_field, expected_status in events:
+            email_pairs = (
+                (f'{event}-case@Acme.test', f'{event}-CASE@acme.test'),
+                (f'{event}-trim@acme.test', f' \t{event}-trim@acme.test '),
+                (f'{event}-both@acme.test', f' {event}-BOTH@Acme.test\t '),
+            )
+            for stored_email, webhook_email in email_pairs:
+                with self.subTest(event=event, email=webhook_email):
+                    lead = Lead.objects.create(
+                        organization=self.organization,
+                        email=stored_email,
+                    )
+                    campaign_lead = CampaignLead.objects.create(
+                        organization=self.organization,
+                        campaign=campaign,
+                        lead=lead,
+                        status='ACTIVE',
+                    )
+
+                    payload = {'event': event, 'email': webhook_email}
+                    with patch('campaigns.tasks.notify_email_bounced'):
+                        response = self._post_webhook(payload)
+
+                    self.assertEqual(response.status_code, status.HTTP_200_OK)
+                    campaign_lead.refresh_from_db()
+                    self.assertEqual(campaign_lead.status, expected_status)
+                    if timestamp_field:
+                        self.assertIsNotNone(
+                            getattr(campaign_lead, timestamp_field)
+                        )
+
+    def test_email_webhook_bounce_marks_lead_bounced_and_stops_sequence(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Webhook bounce flow',
+            status='ACTIVE',
+        )
+        step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hi',
+            template_body='Body',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='webhook-bounce@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() + timedelta(minutes=5),
+        )
+
+        with patch('campaigns.tasks.notify_email_bounced') as mocked_notify:
+            response = self._post_webhook({'event': 'bounce', 'email': 'webhook-bounce@acme.test'})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'BOUNCED')
+        self.assertIsNone(campaign_lead.current_step)
+        self.assertIsNone(campaign_lead.next_execution_time)
+        mocked_notify.assert_called_once_with(self.organization.id, 'webhook-bounce@acme.test')
+
+    def test_email_webhook_persists_bounce_metadata(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Bounce metadata flow',
+            status='ACTIVE',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='bounce@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            status='ACTIVE',
+            last_sent_message_id='msg-123',
+        )
+
+        response = self._post_webhook({
+            'event': 'bounce',
+            'email': 'bounce@acme.test',
+            'message_id': 'msg-123',
+            'bounce': {
+                'type': 'soft',
+                'code': 'mailbox_full',
+                'reason': 'Mailbox full',
+            },
+        })
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'BOUNCED')
+        self.assertEqual(campaign_lead.bounce_type, 'soft')
+        self.assertEqual(campaign_lead.bounce_code, 'mailbox_full')
+        self.assertEqual(campaign_lead.bounce_reason, 'Mailbox full')
+
+    def test_email_webhook_does_not_bounce_finished_lead_without_message_id(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Finished lead webhook safety',
+            status='ACTIVE',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='finished-webhook@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            status='FINISHED',
+            last_sent_message_id='finished-mid-2',
+        )
+
+        response = self._post_webhook({'event': 'bounce', 'email': 'finished-webhook@acme.test'})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'FINISHED')
+
+    def test_dashboard_analytics_isolates_data_by_tenant(self):
+        org2 = Organization.objects.create(name='Other Corp')
+        other_user = User.objects.create_user(
+            email='other@othercorp.test',
+            password='StrongPass123!',
+            organization=org2,
+            role='ADMIN',
+        )
+        other_campaign = Campaign.objects.create(
+            organization=org2,
+            name='Other Corp Campaign',
+            status='ACTIVE',
+        )
+        other_lead = Lead.objects.create(
+            organization=org2,
+            email='otherlead@othercorp.test',
+        )
+        CampaignLead.objects.create(
+            organization=org2,
+            campaign=other_campaign,
+            lead=other_lead,
+            status='REPLIED',
+        )
+
+        # Acme user should see zero data (org2's data must not leak)
+        response = self.client.get('/api/v1/analytics/dashboard/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['total_leads'], 0)
+        self.assertEqual(response.data['active_campaigns'], 0)
+        self.assertEqual(response.data['emails_sent'], 0)
+        self.assertEqual(response.data['replied'], 0)
+        self.assertEqual(response.data['campaign_stats'], [])
+
+        # org2 user should only see their own data
+        self.client.force_authenticate(other_user)
+        response = self.client.get('/api/v1/analytics/dashboard/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['total_leads'], 1)
+        self.assertEqual(response.data['active_campaigns'], 1)
+        self.assertEqual(response.data['replied'], 1)
+
+    def test_dashboard_analytics_requires_authentication(self):
+        self.client.force_authenticate(user=None)
+        response = self.client.get('/api/v1/analytics/dashboard/')
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_unsubscribe_get_shows_confirmation_without_updating_lead(self):
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='unsubscribe@acme.test',
+        )
+        token = generate_unsubscribe_token(lead.id)
+
+        response = self.client.get(f'/api/v1/unsubscribe/{lead.id}/{token}/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('Confirm unsubscribe', response.content.decode('utf-8'))
+        self.assertIn('method="post"', response.content.decode('utf-8'))
+
+        lead.refresh_from_db()
+        self.assertFalse(lead.global_unsubscribe)
+
+    def test_unsubscribe_post_marks_lead_unsubscribed(self):
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='unsubscribe@acme.test',
+        )
+        token = generate_unsubscribe_token(lead.id)
+
+        response = self.client.post(f'/api/v1/unsubscribe/{lead.id}/{token}/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('You have been unsubscribed', response.content.decode('utf-8'))
+
+        lead.refresh_from_db()
+        self.assertTrue(lead.global_unsubscribe)
+
+    def test_unsubscribe_view_rejects_invalid_token(self):
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='badtoken@acme.test',
+        )
+        response = self.client.get(f'/api/v1/unsubscribe/{lead.id}/invalidtoken/')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+        lead.refresh_from_db()
+        self.assertFalse(lead.global_unsubscribe)
+
+
+    def test_one_click_unsubscribe_provider_payloads_are_idempotent(self):
+        lead = Lead.objects.create(
+            organization=self.organization, email='oneclick@acme.test',
+        )
+        url = f'/api/v1/unsubscribe/{lead.id}/{generate_unsubscribe_token(lead.id)}/'
+        client = Client(enforce_csrf_checks=True)
+        response = client.post(
+            url, 'List-Unsubscribe=One-Click',
+            content_type='application/x-www-form-urlencoded',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b'')
+        lead.refresh_from_db()
+        self.assertTrue(lead.global_unsubscribe)
+        response = client.post(url, {'List-Unsubscribe': 'One-Click'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b'')
+        lead.refresh_from_db()
+        self.assertTrue(lead.global_unsubscribe)
+
+    def test_one_click_unsubscribe_rejects_invalid_and_mismatched_tokens(self):
+        lead = Lead.objects.create(
+            organization=self.organization, email='target@acme.test',
+        )
+        other = Lead.objects.create(
+            organization=self.organization, email='other@acme.test',
+        )
+        for token in ['invalidtoken', generate_unsubscribe_token(other.id)]:
+            response = self.client.post(
+                f'/api/v1/unsubscribe/{lead.id}/{token}/',
+                {'List-Unsubscribe': 'One-Click'},
+            )
+            self.assertEqual(response.status_code, 400)
+        lead.refresh_from_db()
+        other.refresh_from_db()
+        self.assertFalse(lead.global_unsubscribe)
+        self.assertFalse(other.global_unsubscribe)
+
+    def test_unsubscribe_head_and_unsupported_methods_do_not_mutate(self):
+        lead = Lead.objects.create(
+            organization=self.organization, email='methods@acme.test',
+        )
+        url = f'/api/v1/unsubscribe/{lead.id}/{generate_unsubscribe_token(lead.id)}/'
+        self.assertEqual(self.client.head(url).status_code, 200)
+        for method in ['PUT', 'PATCH', 'DELETE']:
+            self.assertEqual(self.client.generic(method, url).status_code, 405)
+        lead.refresh_from_db()
+        self.assertFalse(lead.global_unsubscribe)
+
+    def test_google_sequence_reuses_thread_and_rfc_headers(self):
+        campaign, cl, first = self._create_tracking_campaign_lead(
+            'Threaded Gmail', 'thread@acme.test', {},
+        )
+        second = SequenceStep.objects.create(
+            organization=self.organization, campaign=campaign, step_order=2,
+            channel_type='EMAIL', delay_minutes=0, template_subject='Different',
+            template_body='Checking in',
+        )
+        with patch('campaigns.gmail_service._build_service') as build, patch(
+            'campaigns.tasks.personalize_email',
+            side_effect=[('Original', 'Hello'), ('Different', 'Checking in')],
+        ):
+            send = build.return_value.users.return_value.messages.return_value.send
+            send.return_value.execute.side_effect = [
+                {'id': 'one', 'threadId': 'thread'},
+                {'id': 'two', 'threadId': 'thread'},
+            ]
+            send_email_step(cl.id, first.id)
+            send_email_step(cl.id, second.id)
+        cl.refresh_from_db()
+        self.assertEqual(cl.sent_message_ids, ['one', 'two'])
+        self.assertEqual(cl.last_sent_message_id, 'two')
+        self.assertEqual(cl.gmail_thread_id, 'thread')
+        original, followup = [call.kwargs['body'] for call in send.call_args_list]
+        self.assertNotIn('threadId', original)
+        self.assertEqual(followup['threadId'], 'thread')
+        root = message_from_bytes(urlsafe_b64decode(original['raw']))
+        reply = message_from_bytes(urlsafe_b64decode(followup['raw']))
+        self.assertIsNone(root['In-Reply-To'])
+        self.assertEqual(reply['Subject'], root['Subject'])
+        self.assertEqual(reply['In-Reply-To'], root['Message-ID'])
+        self.assertEqual(reply['References'], root['Message-ID'])
+
+    def test_smtp_sequence_headers_and_legacy_history(self):
+        campaign, cl, step = self._create_tracking_campaign_lead(
+            'Threaded SMTP', 'smtp-thread@acme.test', {},
+        )
+        account = campaign.connected_account
+        account.provider = 'CUSTOM'
+        account.save(update_fields=['provider'])
+        cl.last_sent_message_id = 'first@acme.test'
+        cl.save(update_fields=['last_sent_message_id'])
+        with patch('campaigns.mailbox_service._connect_smtp') as connect, patch(
+            'campaigns.tasks.personalize_email', return_value=('Subject', 'Hello'),
+        ):
+            send_email_step(cl.id, step.id)
+            raw = connect.return_value.sendmail.call_args.args[2]
+            message = message_from_string(raw)
+            self.assertEqual(message['In-Reply-To'], '<first@acme.test>')
+            self.assertEqual(message['References'], '<first@acme.test>')
+            cl.refresh_from_db()
+            self.assertEqual(cl.sent_message_ids, ['first@acme.test', cl.last_sent_message_id])
+            self.assertEqual(message['Message-ID'], f'<{cl.last_sent_message_id}>')
+            send_smtp_email(
+                account, cl.lead.email, 'Subject', 'Hello',
+                unsubscribe_url='https://example.test/unsubscribe',
+                references=['first@acme.test', '<second@acme.test>'],
+            )
+            third = message_from_string(connect.return_value.sendmail.call_args.args[2])
+        self.assertEqual(third['In-Reply-To'], '<second@acme.test>')
+        self.assertEqual(third['References'], '<first@acme.test> <second@acme.test>')
+        self.assertEqual(third['List-Unsubscribe'], '<https://example.test/unsubscribe>')
+        self.assertEqual(third['List-Unsubscribe-Post'], 'List-Unsubscribe=One-Click')
+
+    def test_legacy_google_id_survives_failure_and_string_result(self):
+        _, cl, step = self._create_tracking_campaign_lead(
+            'Legacy Gmail', 'legacy-thread@acme.test', {},
+        )
+        cl.last_sent_message_id = 'old'
+        cl.save(update_fields=['last_sent_message_id'])
+        self._send_with_mocks(cl, step, RuntimeError('offline'))
+        cl.refresh_from_db()
+        self.assertEqual(cl.message_ids(), ['old'])
+        # Advance past the 15-minute retry deferral before invoking the retry send.
+        cl.next_execution_time = timezone.now() - timedelta(minutes=1)
+        cl.save(update_fields=['next_execution_time'])
+        self._send_with_mocks(cl, step, 'new')
+        cl.refresh_from_db()
+        self.assertEqual(cl.sent_message_ids, ['old', 'new'])
+        self.assertEqual(cl.last_sent_message_id, 'new')
+
+    @override_settings(ENABLE_AUTO_REPLY_DETECTION=True)
+    def test_earlier_step_reply_reaches_condition_and_poller_once(self):
+        cl, _, _ = self._create_reply_setting_case('Old reply', 'older@acme.test', True)
+        cl.sent_message_ids = ['first', cl.last_sent_message_id]
+        cl.save(update_fields=['sent_message_ids'])
+        with patch('campaigns.tasks.check_for_replies', return_value={'first': 'yes'}) as check:
+            self.assertTrue(_detect_reply_for_campaign_lead(cl))
+            check.assert_called_once_with(cl.campaign.connected_account, cl.sent_message_ids)
+            self.assertEqual(poll_gmail_for_replies(), 'Detected 1 new replies.')
+        cl.refresh_from_db()
+        self.assertEqual(cl.status, 'REPLIED')
+        self.assertIsNotNone(cl.last_replied_at)
+
+    @override_settings(ENABLE_AUTO_REPLY_DETECTION=True)
+    def test_shared_thread_matches_once_per_lead(self):
+        cl, _, _ = self._create_reply_setting_case('Shared', 'shared@acme.test', True)
+        cl.sent_message_ids = ['first', cl.last_sent_message_id]
+        cl.save(update_fields=['sent_message_ids'])
+        matches = {'first': 'same reply', cl.last_sent_message_id: 'same reply'}
+        with patch('campaigns.tasks.check_for_replies', return_value=matches), patch(
+            'campaigns.tasks._handle_detected_campaign_reply',
+        ) as handle:
+            poll_gmail_for_replies()
+        handle.assert_called_once()
+
+    def test_webhook_accepts_earlier_ids_only_for_matching_recipient(self):
+        for event, expected in [('bounce', 'BOUNCED'), ('reply', 'REPLIED')]:
+            with self.subTest(event=event):
+                email = f'{event}-history@acme.test'
+                cl, _, _ = self._create_reply_setting_case(f'History {event}', email, True)
+                cl.status = 'FINISHED'
+                cl.sent_message_ids = ['first@acme.test', cl.last_sent_message_id]
+                cl.save(update_fields=['sent_message_ids', 'status'])
+                payload = {'event': event, 'email': email, 'messageId': 'first'}
+                self.assertEqual(self._post_webhook(payload).status_code, 200)
+                cl.refresh_from_db()
+                self.assertEqual(cl.status, 'FINISHED')
+                payload['messageId'] = '<first@acme.test>'
+                with patch('campaigns.tasks.notify_email_bounced'):
+                    self.assertEqual(self._post_webhook(payload).status_code, 200)
+                cl.refresh_from_db()
+                self.assertEqual(cl.status, expected)
+
+    def test_campaign_mime_unsubscribe_headers_for_gmail_and_smtp(self):
+        account = MagicMock(email_address='sender@acme.test')
+        url = 'https://example.test/api/v1/unsubscribe/123/signed-token/'
+        for unsubscribe_url in [url, None]:
+            with self.subTest(unsubscribe_url=unsubscribe_url):
+                with patch('campaigns.gmail_service._build_service') as build:
+                    send_gmail(account, 'recipient@acme.test', 'Subject', '<p>Hello</p>',
+                               unsubscribe_url=unsubscribe_url)
+                    send = build.return_value.users.return_value.messages.return_value.send
+                    gmail_message = message_from_bytes(
+                        urlsafe_b64decode(send.call_args.kwargs['body']['raw'])
+                    )
+                with patch('campaigns.mailbox_service._connect_smtp') as connect:
+                    send_smtp_email(account, 'recipient@acme.test', 'Subject', '<p>Hello</p>',
+                                    unsubscribe_url=unsubscribe_url)
+                    smtp_message = message_from_string(
+                        connect.return_value.sendmail.call_args.args[2]
+                    )
+                for message in [gmail_message, smtp_message]:
+                    if unsubscribe_url:
+                        self.assertEqual(message.get_all('List-Unsubscribe'), [f'<{url}>'])
+                        self.assertEqual(message.get_all('List-Unsubscribe-Post'),
+                                         ['List-Unsubscribe=One-Click'])
+                    else:
+                        self.assertIsNone(message.get('List-Unsubscribe'))
+                        self.assertIsNone(message.get('List-Unsubscribe-Post'))
+
+    def test_send_email_step_skips_unsubscribed_leads(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Unsubscribe skip test',
+            status='ACTIVE',
+        )
+        email_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='Hi there',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='blocked@acme.test',
+            global_unsubscribe=True,
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=email_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+
+        send_email_step(campaign_lead.id, email_step.id)
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'FINISHED')
+        self.assertIsNone(campaign_lead.current_step)
+        self.assertIsNone(campaign_lead.next_execution_time)
+
+    def test_send_email_step_uses_custom_smtp_account(self):
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='custom-mailbox@acme.test',
+            provider='CUSTOM',
+            smtp_host='smtp.acme.test',
+            smtp_port=587,
+            smtp_username='smtp-user',
+            smtp_password='smtp-pass',
+            smtp_use_tls=True,
+            smtp_use_ssl=False,
+            imap_host='imap.acme.test',
+            imap_port=993,
+            imap_username='imap-user',
+            imap_password='imap-pass',
+            imap_use_ssl=True,
+        )
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Custom SMTP flow',
+            status='ACTIVE',
+            connected_account=account,
+        )
+        email_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='Hi there',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='custom-recipient@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=email_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+
+        with patch('campaigns.tasks.send_smtp_email', return_value='smtp-msg-1') as mocked_send:
+            send_email_step(campaign_lead.id, email_step.id)
+
+        campaign_lead.refresh_from_db()
+        self.assertEqual(campaign_lead.last_sent_message_id, 'smtp-msg-1')
+        self.assertEqual(campaign_lead.status, 'FINISHED')
+        mocked_send.assert_called_once()
+
+    def test_send_email_step_sets_campaign_last_sent_at(self):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Send timestamp flow',
+            status='ACTIVE',
+        )
+        email_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='Hi there',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='timestamp-recipient@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=email_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+
+        send_email_step(campaign_lead.id, email_step.id)
+
+        campaign.refresh_from_db()
+        self.assertIsNotNone(campaign.last_sent_at)
+
+    def test_send_email_step_sets_last_sent_at_for_google_send(self):
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='gmail-sender@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Gmail timestamp flow',
+            status='ACTIVE',
+            connected_account=account,
+        )
+        email_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='Hi there',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='gmail-recipient@acme.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=email_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+
+        with patch('campaigns.tasks.send_gmail', return_value='google-msg-1') as mocked_send:
+            send_email_step(campaign_lead.id, email_step.id)
+
+        campaign_lead.refresh_from_db()
+        campaign.refresh_from_db()
+        self.assertEqual(campaign_lead.last_sent_message_id, 'google-msg-1')
+        self.assertIsNotNone(campaign.last_sent_at)
+        mocked_send.assert_called_once()
+
+    def test_send_email_step_skips_blocked_domain_leads(self):
+        blocked = BlockedDomain.objects.create(
+            organization=self.organization,
+            domain='blocked.test',
+        )
+        # Simulate a legacy row that predates model normalization.
+        BlockedDomain.objects.filter(pk=blocked.pk).update(domain='BLOCKED.Test')
+        account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='sender@acme.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Blocked domain skip test',
+            status='ACTIVE',
+            connected_account=account,
+        )
+        email_step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='Hi there',
+        )
+        lead = Lead.objects.create(
+            organization=self.organization,
+            email='lead@sub.blocked.test',
+        )
+        campaign_lead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=email_step,
+            status='ACTIVE',
+            next_execution_time=timezone.now() - timedelta(minutes=1),
+        )
+
+        with patch('campaigns.tasks.send_gmail') as mocked_send:
+            send_email_step(campaign_lead.id, email_step.id)
+
+        campaign_lead.refresh_from_db()
+        campaign.refresh_from_db()
+        self.assertEqual(campaign_lead.status, 'SKIPPED')
+        self.assertIsNone(campaign_lead.current_step)
+        self.assertIsNone(campaign_lead.next_execution_time)
+        self.assertEqual(campaign.status, 'COMPLETED')
+        mocked_send.assert_not_called()
+
+
+    @override_settings(
+        GOOGLE_CLIENT_ID='test-google-client-id',
+        GOOGLE_CLIENT_SECRET='test-google-client-secret',
+        GOOGLE_REDIRECT_URI='https://example.test/api/v1/auth/google/callback',
+        GOOGLE_SCOPES=['https://www.googleapis.com/auth/gmail.send'],
+    )
+    def test_open_click_and_reply_events_queue_outgoing_webhooks(self):
+        _, open_lead, _ = self._create_tracking_campaign_lead(
+            'Webhook open event',
+            'webhook-open-event@recipient.test',
+            {'track_opens': True},
+            channel_type='CONDITION_OPEN',
+        )
+        _, click_lead, _ = self._create_tracking_campaign_lead(
+            'Webhook click event',
+            'webhook-click-event@recipient.test',
+            {'track_clicks': True},
+            channel_type='CONDITION_CLICK',
+        )
+        reply_lead, _, _ = self._create_reply_setting_case(
+            'Webhook reply event',
+            'webhook-reply-event@acme.test',
+            True,
+        )
+
+        with patch('campaigns.tasks.dispatch_outgoing_webhook.delay') as dispatch:
+            with self.captureOnCommitCallbacks(execute=True):
+                open_response = self._post_webhook({
+                    'event': 'open',
+                    'email': 'webhook-open-event@recipient.test',
+                })
+                click_response = self._post_webhook({
+                    'event': 'click',
+                    'email': 'webhook-click-event@recipient.test',
+                })
+                reply_response = self._post_webhook({
+                    'event': 'reply',
+                    'email': 'webhook-reply-event@acme.test',
+                    'message_id': reply_lead.last_sent_message_id,
+                })
+
+        self.assertEqual(open_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(click_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(reply_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [call.args[1] for call in dispatch.call_args_list],
+            ['email.opened', 'email.clicked', 'lead.replied'],
+        )
+
+    def test_duplicate_reply_does_not_queue_duplicate_outgoing_webhooks(self):
+        campaign_lead, _, _ = self._create_reply_setting_case(
+            'Webhook duplicate reply',
+            'webhook-duplicate-reply@acme.test',
+            True,
+        )
+
+        with patch('campaigns.tasks.dispatch_outgoing_webhook.delay') as dispatch:
+            with self.captureOnCommitCallbacks(execute=True):
+                for _ in range(2):
+                    response = self._post_webhook({
+                        'event': 'reply',
+                        'email': 'webhook-duplicate-reply@acme.test',
+                        'message_id': campaign_lead.last_sent_message_id,
+                    })
+                    self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        dispatch.assert_called_once()
+        self.assertEqual(dispatch.call_args.args[1], 'lead.replied')
+
+class GoogleOAuthStateTests(APITestCase):
+    def setUp(self):
+        self.organization = Organization.objects.create(name='OAuth Org')
+        self.user = User.objects.create_user(
+            email='oauth-owner@acme.test',
+            password='StrongPass123!',
+            organization=self.organization,
+            role='ADMIN',
+        )
+        self.client.force_authenticate(self.user)
+
+    def test_login_view_signs_oauth_state(self):
+        response = self.client.get(
+            '/api/v1/auth/google/login',
+            {'frontend_origin': 'https://app.example.test'},
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_302_FOUND)
+        redirect_url = response['Location']
+        parsed = urlparse(redirect_url)
+        params = parse_qs(parsed.query)
+        state = params['state'][0]
+
+        state_data = signing.loads(
+            state,
+            salt='leadorbit-google-oauth-state',
+            max_age=600,
+        )
+        self.assertEqual(state_data['user_id'], str(self.user.id))
+        self.assertEqual(state_data['org_id'], str(self.organization.id))
+        self.assertEqual(state_data['frontend_origin'], 'https://app.example.test')
+
+    def test_callback_rejects_tampered_state_and_accepts_signed_state(self):
+        with patch('campaigns.google_auth_views.requests.post') as mock_post, patch(
+            'campaigns.google_auth_views.requests.get'
+        ) as mock_get:
+            mock_post.return_value.status_code = 200
+            mock_post.return_value.json.return_value = {
+                'access_token': 'access-token',
+                'refresh_token': 'refresh-token',
+                'expires_in': 3600,
+            }
+            mock_get.return_value.json.return_value = {'email': 'sender@example.test'}
+
+            signed_state = signing.dumps(
+                {
+                    'user_id': str(self.user.id),
+                    'org_id': str(self.organization.id),
+                    'frontend_origin': 'https://app.example.test',
+                },
+                salt='leadorbit-google-oauth-state',
+            )
+            response = self.client.get(
+                '/api/v1/auth/google/callback',
+                {'code': 'authorization-code', 'state': signed_state},
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_302_FOUND)
+        self.assertIn('google_auth=connected', response['Location'])
+        account = ConnectedEmailAccount.objects.get(
+            organization=self.organization,
+            connected_by=self.user,
+            provider='GOOGLE',
+            email_address='sender@example.test',
+        )
+        self.assertTrue(account.warmup_enabled)
+        self.assertEqual(account.warmup_day, 1)
+        self.assertEqual(account.daily_send_limit, 10)
+
+        tampered_state = signed_state[:-1] + ('x' if signed_state[-1] != 'x' else 'y')
+        response = self.client.get(
+            '/api/v1/auth/google/callback',
+            {'code': 'authorization-code', 'state': tampered_state},
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_302_FOUND)
+        self.assertIn('google_auth=error', response['Location'])
+        self.assertIn('reason=no_user', response['Location'])
+
+
+class MultiTenantQueueAndRateLimitTests(APITestCase):
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def test_route_task_prioritizes_manual_over_bulk(self):
+        from backend.celery import route_task
+
+        self.assertEqual(
+            route_task('campaigns.tasks.send_email_step', [], {'is_manual': True}, {}),
+            {'queue': 'fast', 'routing_key': 'fast'},
+        )
+        self.assertEqual(
+            route_task('campaigns.tasks.send_email_step', [], {'priority': 'fast'}, {}),
+            {'queue': 'fast', 'routing_key': 'fast'},
+        )
+        self.assertEqual(
+            route_task('campaigns.tasks.send_email_step', [], {}, {}),
+            {'queue': 'bulk', 'routing_key': 'bulk'},
+        )
+        self.assertEqual(
+            route_task('campaigns.tasks.process_active_leads', [], {}, {}),
+            {'queue': 'bulk', 'routing_key': 'bulk'},
+        )
+
+    def test_org_rate_limit_isolates_tenants(self):
+        from django.test import override_settings
+        from campaigns.tasks import _check_org_email_rate_limit
+
+        with override_settings(ORG_EMAIL_RATE_LIMIT=2, ORG_EMAIL_RATE_WINDOW_SECONDS=60):
+            # Tenant A hits its limit of 2
+            self.assertTrue(_check_org_email_rate_limit(101))
+            self.assertTrue(_check_org_email_rate_limit(101))
+            self.assertFalse(_check_org_email_rate_limit(101))
+
+            # Tenant B is unaffected
+            self.assertTrue(_check_org_email_rate_limit(202))
+            self.assertTrue(_check_org_email_rate_limit(202))
+
+
+
+class ReplyAnalyzerTests(APITestCase):
+    def setUp(self):
+        from tenants.models import Organization
+        from leads.models import Lead
+        from campaigns.models import Campaign, CampaignLead
+        self.org = Organization.objects.create(name='Reply Org')
+        self.lead = Lead.objects.create(organization=self.org, email='reply@example.com', first_name='Sam')
+        self.campaign = Campaign.objects.create(organization=self.org, name='Reply Camp', status='ACTIVE')
+        self.clead = CampaignLead.objects.create(organization=self.org, campaign=self.campaign, lead=self.lead)
+
+    def test_classify_reply_fallback_categories(self):
+        import os
+        from unittest.mock import patch
+        from campaigns.ai import classify_reply
+        with patch.dict(os.environ, {'GEMINI_API_KEY': ''}, clear=False):
+            self.assertEqual(classify_reply('Please unsubscribe me from this list.'), 'UNSUBSCRIBE')
+            self.assertEqual(classify_reply('Yes, tell me more.\n\n> Click here to unsubscribe.'), 'INTERESTED')
+            self.assertEqual(classify_reply('I booked a meeting on your calendar.'), 'MEETING_BOOKED')
+            self.assertEqual(classify_reply('Not interested in a meeting, thanks.'), 'NOT_INTERESTED')
+            self.assertEqual(classify_reply('Sounds great, tell me more about your password manager.'), 'INTERESTED')
+            self.assertEqual(classify_reply("I'll pass, thanks."), 'NOT_INTERESTED')
+
+    def test_handle_detected_reply_persists_classification_and_unsubscribes(self):
+        from unittest.mock import patch
+        from campaigns.tasks import _handle_detected_campaign_reply
+        with patch('campaigns.tasks.classify_reply', return_value='UNSUBSCRIBE'):
+            _handle_detected_campaign_reply(self.clead, reply_text='Please unsubscribe me immediately.')
+        self.clead.refresh_from_db()
+        self.lead.refresh_from_db()
+        self.assertEqual(self.clead.reply_classification, 'UNSUBSCRIBE')
+        self.assertTrue(self.lead.global_unsubscribe)
+
+class ConnectedAccountTestConnectionTests(APITestCase):
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from tenants.models import Organization
+        User = get_user_model()
+        self.org = Organization.objects.create(name='SMTP Org')
+        self.user = User.objects.create_user(
+            email='smtp@example.com',
+            password='password123',
+            organization=self.org,
+            role='MANAGER',
+        )
+        self.member = User.objects.create_user(
+            email='member-smtp@example.com',
+            password='password123',
+            organization=self.org,
+            role='MEMBER',
+        )
+        self.client.force_authenticate(user=self.user)
+
+    def test_member_forbidden_on_test_connection(self):
+        self.client.force_authenticate(user=self.member)
+        res = self.client.post(
+            '/api/v1/connected-accounts/test-connection/',
+            {'smtp_host': 'smtp.example.com'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 403)
+
+    def test_ssrf_hosts_rejected(self):
+        for unsafe_host in ('127.0.0.1', '169.254.169.254', 'localhost'):
+            res = self.client.post(
+                '/api/v1/connected-accounts/test-connection/',
+                {'smtp_host': unsafe_host},
+                format='json',
+            )
+            self.assertEqual(res.status_code, 400)
+            self.assertFalse(res.data['ok'])
+
+    def test_connection_success_and_sanitized_failure(self):
+        from unittest.mock import MagicMock, patch
+
+        mock_smtp = MagicMock()
+        mock_imap = MagicMock()
+        with patch('campaigns.views._validate_public_mail_host', return_value=None), \
+             patch('campaigns.mailbox_service._connect_smtp', return_value=mock_smtp), \
+             patch('campaigns.mailbox_service._connect_imap', return_value=mock_imap):
+            res = self.client.post(
+                '/api/v1/connected-accounts/test-connection/',
+                {
+                    'smtp_host': 'smtp.example.com',
+                    'smtp_port': 587,
+                    'smtp_username': 'user@example.com',
+                    'smtp_password': 'secret',
+                    'imap_host': 'imap.example.com',
+                    'imap_port': 993,
+                    'imap_username': 'user@example.com',
+                    'imap_password': 'secret',
+                },
+                format='json',
+            )
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.data['ok'])
+        self.assertEqual(res.data['smtp'], 'connected')
+        self.assertEqual(res.data['imap'], 'connected')
+
+        with patch('campaigns.views._validate_public_mail_host', return_value=None), \
+             patch('campaigns.mailbox_service._connect_smtp', side_effect=RuntimeError('secret internal banner')):
+            fail_res = self.client.post(
+                '/api/v1/connected-accounts/test-connection/',
+                {'smtp_host': 'smtp.example.com'},
+                format='json',
+            )
+        self.assertEqual(fail_res.status_code, 400)
+        self.assertFalse(fail_res.data['ok'])
+        self.assertNotIn('secret internal banner', fail_res.data['detail'])
+
+
+class DashboardAnalyticsTimeSeriesTests(APITestCase):
+    ENDPOINT = '/api/v1/analytics/dashboard/'
+    FIXED_NOW = datetime(2026, 6, 15, 18, 30, 0, tzinfo=dt_timezone.utc)
+
+    def setUp(self):
+        self.organization = Organization.objects.create(name='Analytics Org')
+        self.user = User.objects.create_user(
+            email='analytics@acme.test',
+            password='StrongPass123!',
+            organization=self.organization,
+            role=User.ROLE_ADMIN,
+            is_email_verified=True,
+        )
+        self.campaign = Campaign.objects.create(
+            organization=self.organization,
+            name='Analytics Campaign',
+            status='ACTIVE',
+        )
+        self._lead_counter = 0
+        self.client.force_authenticate(self.user)
+
+    def _create_campaign_lead(
+        self,
+        *,
+        organization=None,
+        campaign=None,
+        status_value='ACTIVE',
+        created_at=None,
+        last_opened_at=None,
+        last_replied_at=None,
+    ):
+        org = organization or self.organization
+        camp = campaign or self.campaign
+        self._lead_counter += 1
+        lead = Lead.objects.create(
+            organization=org,
+            email=f'lead-{self._lead_counter}@acme.test',
+        )
+        cl = CampaignLead.objects.create(
+            organization=org,
+            campaign=camp,
+            lead=lead,
+            status=status_value,
+            last_opened_at=last_opened_at,
+            last_replied_at=last_replied_at,
+        )
+        if created_at is not None:
+            CampaignLead.objects.filter(pk=cl.pk).update(created_at=created_at)
+            cl.refresh_from_db()
+        return cl
+
+    def test_older_enrollment_with_recent_open_appears_in_opened_series(self):
+        old_enrollment = self.FIXED_NOW - timedelta(days=45)
+        recent_open = datetime(2026, 6, 13, 9, 15, 0, tzinfo=dt_timezone.utc)
+        self._create_campaign_lead(
+            status_value='ACTIVE',
+            created_at=old_enrollment,
+            last_opened_at=recent_open,
+        )
+
+        with patch('django.utils.timezone.now', return_value=self.FIXED_NOW):
+            response = self.client.get(f'{self.ENDPOINT}?days=7')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ts = response.data['time_series']
+        self.assertEqual(len(ts['labels']), 7)
+        open_idx = ts['labels'].index('2026-06-13')
+        expected_opened = [0] * 7
+        expected_opened[open_idx] = 1
+        self.assertEqual(ts['opened'], expected_opened)
+        self.assertEqual(ts['sent'], [0] * 7)
+        self.assertEqual(ts['replied'], [0] * 7)
+
+    def test_older_enrollment_with_recent_reply_appears_in_replied_series(self):
+        old_enrollment = self.FIXED_NOW - timedelta(days=60)
+        recent_reply = datetime(2026, 6, 14, 22, 45, 0, tzinfo=dt_timezone.utc)
+        self._create_campaign_lead(
+            status_value='REPLIED',
+            created_at=old_enrollment,
+            last_replied_at=recent_reply,
+        )
+
+        with patch('django.utils.timezone.now', return_value=self.FIXED_NOW):
+            response = self.client.get(f'{self.ENDPOINT}?days=7')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ts = response.data['time_series']
+        reply_idx = ts['labels'].index('2026-06-14')
+        expected_replied = [0] * 7
+        expected_replied[reply_idx] = 1
+        self.assertEqual(ts['replied'], expected_replied)
+        self.assertEqual(ts['sent'], [0] * 7)
+        self.assertEqual(ts['opened'], [0] * 7)
+
+    def test_events_before_window_start_are_excluded(self):
+        # For days=7 on 2026-06-15, window_start is 2026-06-09 00:00:00 UTC.
+        before_window = datetime(2026, 6, 8, 23, 59, 59, tzinfo=dt_timezone.utc)
+        self._create_campaign_lead(
+            status_value='ACTIVE',
+            created_at=self.FIXED_NOW - timedelta(days=30),
+            last_opened_at=before_window,
+        )
+        self._create_campaign_lead(
+            status_value='REPLIED',
+            created_at=self.FIXED_NOW - timedelta(days=30),
+            last_replied_at=before_window,
+        )
+
+        with patch('django.utils.timezone.now', return_value=self.FIXED_NOW):
+            response = self.client.get(f'{self.ENDPOINT}?days=7')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ts = response.data['time_series']
+        self.assertEqual(ts['sent'], [0] * 7)
+        self.assertEqual(ts['opened'], [0] * 7)
+        self.assertEqual(ts['replied'], [0] * 7)
+
+    def test_oldest_calendar_day_early_morning_event_is_included(self):
+        # FIXED_NOW is 18:30 UTC; oldest day for days=7 is 2026-06-09.
+        # Events at 00:05 / 01:00 UTC are earlier than 18:30 but on the oldest calendar day.
+        oldest_day_open = datetime(2026, 6, 9, 0, 5, 0, tzinfo=dt_timezone.utc)
+        oldest_day_reply = datetime(2026, 6, 9, 1, 0, 0, tzinfo=dt_timezone.utc)
+        oldest_day_sent = datetime(2026, 6, 9, 2, 0, 0, tzinfo=dt_timezone.utc)
+
+        self._create_campaign_lead(
+            status_value='ACTIVE',
+            created_at=self.FIXED_NOW - timedelta(days=20),
+            last_opened_at=oldest_day_open,
+        )
+        self._create_campaign_lead(
+            status_value='REPLIED',
+            created_at=oldest_day_sent,
+            last_replied_at=oldest_day_reply,
+        )
+
+        with patch('django.utils.timezone.now', return_value=self.FIXED_NOW):
+            with timezone.override('America/New_York'):
+                response = self.client.get(f'{self.ENDPOINT}?days=7')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ts = response.data['time_series']
+        self.assertEqual(ts['labels'][0], '2026-06-09')
+        self.assertEqual(ts['opened'][0], 1)
+        self.assertEqual(ts['replied'][0], 1)
+        self.assertEqual(ts['sent'][0], 1)
+
+    def test_time_series_isolates_events_by_tenant(self):
+        other_org = Organization.objects.create(name='Other Analytics Org')
+        other_campaign = Campaign.objects.create(
+            organization=other_org,
+            name='Other Campaign',
+            status='ACTIVE',
+        )
+        inside_window = datetime(2026, 6, 14, 12, 0, 0, tzinfo=dt_timezone.utc)
+        self._create_campaign_lead(
+            organization=other_org,
+            campaign=other_campaign,
+            status_value='REPLIED',
+            created_at=inside_window,
+            last_opened_at=inside_window,
+            last_replied_at=inside_window,
+        )
+
+        with patch('django.utils.timezone.now', return_value=self.FIXED_NOW):
+            response = self.client.get(f'{self.ENDPOINT}?days=7')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ts = response.data['time_series']
+        self.assertEqual(ts['sent'], [0] * 7)
+        self.assertEqual(ts['opened'], [0] * 7)
+        self.assertEqual(ts['replied'], [0] * 7)
+
+    def test_days_clamping_and_single_day_window(self):
+        today_early = datetime.combine(
+            self.FIXED_NOW.date(),
+            time(0, 10, 0),
+            tzinfo=dt_timezone.utc,
+        )
+        yesterday_late = datetime(2026, 6, 14, 23, 59, 59, tzinfo=dt_timezone.utc)
+
+        self._create_campaign_lead(
+            status_value='ACTIVE',
+            created_at=self.FIXED_NOW - timedelta(days=10),
+            last_opened_at=today_early,
+        )
+        self._create_campaign_lead(
+            status_value='ACTIVE',
+            created_at=self.FIXED_NOW - timedelta(days=10),
+            last_opened_at=yesterday_late,
+        )
+
+        with patch('django.utils.timezone.now', return_value=self.FIXED_NOW):
+            for param in ('1', '0', '-5'):
+                res = self.client.get(f'{self.ENDPOINT}?days={param}')
+                self.assertEqual(res.status_code, status.HTTP_200_OK)
+                ts = res.data['time_series']
+                self.assertEqual(ts['labels'], ['2026-06-15'])
+                self.assertEqual(ts['opened'], [1])
+
+            for param in ('365', '999'):
+                res = self.client.get(f'{self.ENDPOINT}?days={param}')
+                self.assertEqual(res.status_code, status.HTTP_200_OK)
+                self.assertEqual(len(res.data['time_series']['labels']), 365)
+
+            invalid_res = self.client.get(f'{self.ENDPOINT}?days=invalid')
+            self.assertEqual(invalid_res.status_code, status.HTTP_200_OK)
+            self.assertEqual(len(invalid_res.data['time_series']['labels']), 30)
+
+    def test_opened_and_replied_use_independent_timestamps(self):
+        open_dt = datetime(2026, 6, 11, 10, 0, 0, tzinfo=dt_timezone.utc)
+        reply_dt = datetime(2026, 6, 14, 16, 0, 0, tzinfo=dt_timezone.utc)
+
+        # Single CampaignLead opened on June 11 and replied on June 14.
+        self._create_campaign_lead(
+            status_value='REPLIED',
+            created_at=self.FIXED_NOW - timedelta(days=30),
+            last_opened_at=open_dt,
+            last_replied_at=reply_dt,
+        )
+
+        with patch('django.utils.timezone.now', return_value=self.FIXED_NOW):
+            response = self.client.get(f'{self.ENDPOINT}?days=7')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ts = response.data['time_series']
+        open_idx = ts['labels'].index('2026-06-11')
+        reply_idx = ts['labels'].index('2026-06-14')
+
+        expected_opened = [0] * 7
+        expected_opened[open_idx] = 1
+        expected_replied = [0] * 7
+        expected_replied[reply_idx] = 1
+
+        self.assertEqual(ts['opened'], expected_opened)
+        self.assertEqual(ts['replied'], expected_replied)
+
+
+class ProcessNowSecurityAndIsolationTests(APITestCase):
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from tenants.models import Organization
+        from leads.models import Lead
+        from campaigns.models import Campaign, CampaignLead, SequenceStep
+
+        User = get_user_model()
+        self.org = Organization.objects.create(name='Org A')
+        self.other_org = Organization.objects.create(name='Org B')
+        self.manager = User.objects.create_user(
+            email='manager@orga.test',
+            password='password123',
+            organization=self.org,
+            role='MANAGER',
+        )
+        self.member = User.objects.create_user(
+            email='member@orga.test',
+            password='password123',
+            organization=self.org,
+            role='MEMBER',
+        )
+        self.campaign_a = Campaign.objects.create(organization=self.org, name='Camp A', status='ACTIVE')
+        self.campaign_b = Campaign.objects.create(organization=self.org, name='Camp B', status='ACTIVE')
+        self.draft_camp = Campaign.objects.create(organization=self.org, name='Draft', status='DRAFT')
+        self.other_camp = Campaign.objects.create(organization=self.other_org, name='Other Camp', status='ACTIVE')
+
+        for camp, email in (
+            (self.campaign_a, 'a@test.com'),
+            (self.campaign_b, 'b@test.com'),
+            (self.other_camp, 'o@test.com'),
+        ):
+            SequenceStep.objects.create(
+                organization=camp.organization,
+                campaign=camp,
+                step_order=1,
+                channel_type='EMAIL',
+                delay_minutes=0,
+                template_subject='Hi',
+                template_body='Body',
+            )
+            lead = Lead.objects.create(organization=camp.organization, email=email)
+            CampaignLead.objects.create(organization=camp.organization, campaign=camp, lead=lead)
+
+    def test_member_forbidden_on_process_now(self):
+        self.client.force_authenticate(user=self.member)
+        res = self.client.post(f'/api/v1/campaigns/{self.campaign_a.id}/process_now/')
+        self.assertEqual(res.status_code, 403)
+
+    def test_non_active_campaign_returns_400(self):
+        self.client.force_authenticate(user=self.manager)
+        res = self.client.post(f'/api/v1/campaigns/{self.draft_camp.id}/process_now/')
+        self.assertEqual(res.status_code, 400)
+
+    def test_process_now_scoped_to_target_campaign_only(self):
+        from unittest.mock import patch
+        self.client.force_authenticate(user=self.manager)
+        with patch('campaigns.tasks.send_email_step.delay') as mocked_delay:
+            res = self.client.post(f'/api/v1/campaigns/{self.campaign_a.id}/process_now/')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['processed_leads'], 1)
+        self.assertEqual(mocked_delay.call_count, 1)
+
+
+class SendEmailStepStateAndDueGuardsTests(APITestCase):
+    def setUp(self):
+        self.organization = Organization.objects.create(name='Guard Org')
+        self.user = User.objects.create_user(
+            email='guard-owner@acme.test',
+            password='password123',
+            organization=self.organization,
+            role='ADMIN',
+        )
+        self.account = ConnectedEmailAccount.objects.create(
+            organization=self.organization,
+            connected_by=self.user,
+            email_address='sender@guard.test',
+            provider='GOOGLE',
+            access_token='token',
+            refresh_token='refresh',
+        )
+
+    def _make_lead(
+        self,
+        email,
+        *,
+        campaign_status='ACTIVE',
+        lead_status='ACTIVE',
+        next_execution_time=None,
+        ooo_resume_at=None,
+    ):
+        campaign = Campaign.objects.create(
+            organization=self.organization,
+            name=f'Campaign {email}',
+            status=campaign_status,
+            connected_account=self.account,
+        )
+        step = SequenceStep.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hello',
+            template_body='Body',
+        )
+        lead = Lead.objects.create(organization=self.organization, email=email)
+        clead = CampaignLead.objects.create(
+            organization=self.organization,
+            campaign=campaign,
+            lead=lead,
+            current_step=step,
+            status=lead_status,
+            next_execution_time=next_execution_time,
+            ooo_resume_at=ooo_resume_at,
+        )
+        return campaign, clead, step
+
+    def test_paused_campaign_skips_send_and_preserves_state(self):
+        due_at = timezone.now() - timedelta(minutes=2)
+        _, clead, step = self._make_lead(
+            'paused-camp@guard.test',
+            campaign_status='PAUSED',
+            lead_status='ACTIVE',
+            next_execution_time=due_at,
+        )
+        with patch('campaigns.tasks.send_gmail') as send_email:
+            send_email_step(clead.id, step.id)
+
+        send_email.assert_not_called()
+        clead.refresh_from_db()
+        self.assertEqual(clead.status, 'ACTIVE')
+        self.assertEqual(clead.next_execution_time, due_at)
+
+    def test_ooo_paused_lead_skips_send_and_preserves_ooo_fields(self):
+        resume_at = timezone.now() + timedelta(days=7)
+        _, clead, step = self._make_lead(
+            'ooo-lead@guard.test',
+            campaign_status='ACTIVE',
+            lead_status='PAUSED',
+            next_execution_time=resume_at,
+            ooo_resume_at=resume_at,
+        )
+        with patch('campaigns.tasks.send_gmail') as send_email:
+            send_email_step(clead.id, step.id)
+
+        send_email.assert_not_called()
+        clead.refresh_from_db()
+        self.assertEqual(clead.status, 'PAUSED')
+        self.assertEqual(clead.next_execution_time, resume_at)
+        self.assertEqual(clead.ooo_resume_at, resume_at)
+
+    def test_terminal_lead_statuses_skip_send_and_preserve_state(self):
+        due_at = timezone.now() - timedelta(minutes=5)
+        for terminal_status in ('REPLIED', 'BOUNCED', 'SKIPPED', 'FINISHED'):
+            with self.subTest(status=terminal_status):
+                _, clead, step = self._make_lead(
+                    f'{terminal_status.lower()}@guard.test',
+                    campaign_status='ACTIVE',
+                    lead_status=terminal_status,
+                    next_execution_time=due_at,
+                )
+                with patch('campaigns.tasks.send_gmail') as send_email:
+                    send_email_step(clead.id, step.id)
+
+                send_email.assert_not_called()
+                clead.refresh_from_db()
+                self.assertEqual(clead.status, terminal_status)
+                self.assertEqual(clead.next_execution_time, due_at)
+
+    def test_future_next_execution_time_skips_scheduled_send_but_allows_manual(self):
+        future_at = timezone.now() + timedelta(minutes=30)
+        _, clead, step = self._make_lead(
+            'future@guard.test',
+            campaign_status='ACTIVE',
+            lead_status='ACTIVE',
+            next_execution_time=future_at,
+        )
+        with patch('campaigns.tasks.send_gmail', return_value='msg-manual') as send_email:
+            send_email_step(clead.id, step.id)
+            send_email.assert_not_called()
+            clead.refresh_from_db()
+            self.assertEqual(clead.status, 'ACTIVE')
+            self.assertEqual(clead.next_execution_time, future_at)
+
+            send_email_step(clead.id, step.id, is_manual=True)
+            send_email.assert_called_once()
+
+
+class NativeOpenTrackingTests(APITestCase):
+    def setUp(self):
+        from tenants.models import Organization
+        from leads.models import Lead
+        from campaigns.models import Campaign, CampaignLead, SequenceStep
+
+        self.org = Organization.objects.create(
+            name='Open Org',
+            custom_tracking_domain='track.openorg.test',
+            custom_tracking_domain_verified=True,
+        )
+        self.other_org = Organization.objects.create(
+            name='Other Open Org',
+            custom_tracking_domain='track.other.test',
+            custom_tracking_domain_verified=True,
+        )
+        self.lead = Lead.objects.create(organization=self.org, email='open@example.com')
+        self.campaign = Campaign.objects.create(
+            organization=self.org,
+            name='Open Camp',
+            status='ACTIVE',
+            settings={'track_opens': True},
+        )
+        self.step = SequenceStep.objects.create(
+            organization=self.org,
+            campaign=self.campaign,
+            step_order=1,
+            channel_type='EMAIL',
+            delay_minutes=0,
+            template_subject='Hi',
+            template_body='Hello world',
+        )
+        self.clead = CampaignLead.objects.create(
+            organization=self.org,
+            campaign=self.campaign,
+            lead=self.lead,
+            current_step=self.step,
+        )
+
+    def test_open_token_roundtrip_and_invalid(self):
+        from campaigns.utils import generate_open_token, read_open_token
+        token = generate_open_token(self.clead.id, self.step.id)
+        self.assertEqual(read_open_token(token), (str(self.clead.id), str(self.step.id)))
+        self.assertIsNone(read_open_token('tampered-token'))
+
+    def test_pixel_injection_respects_track_opens_and_custom_domain(self):
+        from campaigns.tasks import inject_open_tracking_pixel
+        html = '<html><body><p>Hello</p></body></html>'
+        injected = inject_open_tracking_pixel(html, self.clead.id, self.step.id, organization=self.org)
+        self.assertIn('https://track.openorg.test/api/v1/opens/track/?t=', injected)
+        self.assertIn('width="1" height="1"', injected)
+
+    def test_open_tracking_endpoint_gif_and_recording(self):
+        from campaigns.utils import generate_open_token
+        token = generate_open_token(self.clead.id, self.step.id)
+        res = self.client.get(f'/api/v1/opens/track/?t={token}')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res['Content-Type'], 'image/gif')
+        self.assertEqual(res['Cache-Control'], 'no-store, no-cache, must-revalidate, private')
+        self.assertTrue(res.content.startswith(b'GIF89a'))
+
+        self.clead.refresh_from_db()
+        self.campaign.refresh_from_db()
+        self.assertIsNotNone(self.clead.last_opened_at)
+        self.assertGreaterEqual(self.campaign.open_count, 1)
+
+    def test_open_tracking_custom_domain_tenant_isolation(self):
+        from campaigns.utils import generate_open_token
+        token = generate_open_token(self.clead.id, self.step.id)
+        res = self.client.get(
+            f'/o/?t={token}',
+            HTTP_HOST='track.other.test',
+        )
+        self.assertEqual(res.status_code, 200)
+        self.clead.refresh_from_db()
+        self.assertIsNone(self.clead.last_opened_at)
+
+
+class EmailTemplateUseEndpointTests(APITestCase):
+    def setUp(self):
+        from campaigns.models import EmailTemplate
+
+        self.org = Organization.objects.create(name='Template Org')
+        self.other_org = Organization.objects.create(name='Other Template Org')
+        self.user = User.objects.create_user(
+            email='templates@orga.test', password='testpass123',
+            organization=self.org, role='MEMBER', is_email_verified=True,
+        )
+        self.template = EmailTemplate.objects.create(
+            organization=self.org, name='Intro', subject='Hi', body='Body', usage_count=3,
+        )
+        self.other_template = EmailTemplate.objects.create(
+            organization=self.other_org, name='Theirs', subject='Hi', body='Body', usage_count=7,
+        )
+        self.client.force_authenticate(user=self.user)
+
+    def test_use_increments_usage_count_and_returns_template(self):
+        res = self.client.post(f'/api/v1/email-templates/{self.template.id}/use/')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['usage_count'], 4)
+        self.template.refresh_from_db()
+        self.assertEqual(self.template.usage_count, 4)
+
+    def test_use_increments_from_db_value_not_stale_client_count(self):
+        type(self.template).objects.filter(pk=self.template.pk).update(usage_count=10)
+        res = self.client.post(f'/api/v1/email-templates/{self.template.id}/use/')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['usage_count'], 11)
+
+    def test_use_is_scoped_to_own_organization(self):
+        res = self.client.post(f'/api/v1/email-templates/{self.other_template.id}/use/')
+        self.assertEqual(res.status_code, 404)
+        self.other_template.refresh_from_db()
+        self.assertEqual(self.other_template.usage_count, 7)
+
+    def test_use_requires_authentication(self):
+        self.client.force_authenticate(user=None)
+        res = self.client.post(f'/api/v1/email-templates/{self.template.id}/use/')
+        self.assertIn(res.status_code, (401, 403))
+        self.template.refresh_from_db()
+        self.assertEqual(self.template.usage_count, 3)

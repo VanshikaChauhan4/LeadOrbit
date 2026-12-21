@@ -1,0 +1,470 @@
+import re
+from celery import shared_task
+from django.conf import settings
+from campaigns.ai import _get_gemini_api_key
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
+from .csv_mapping import STANDARD_FIELD_ALIASES, normalize_header, read_csv
+from .models import Lead
+from .models import LeadImportJob
+from tenants.models import Organization
+import logging
+
+logger = logging.getLogger(__name__)
+
+def _normalize_custom_variable_key(value):
+    return re.sub(r'[^a-z0-9]+', '_', (value or '').strip().lower()).strip('_')
+
+
+STANDARD_CSV_HEADERS = {
+    normalize_header(alias)
+    for aliases in STANDARD_FIELD_ALIASES.values()
+    for alias in aliases
+}
+
+
+def _normalize_row(row):
+    normalized = {}
+    for key, value in row.items():
+        if key is not None:
+            normalized[normalize_header(key)] = (value or '').strip()
+    return normalized
+
+
+def _get_field(row, *keys):
+    """Return the first non-empty value found for any of the given key aliases."""
+    for key in keys:
+        val = row.get(normalize_header(key), '')
+        if val:
+            return val
+    return ''
+
+
+def _extract_custom_variables(row):
+    custom_variables = {}
+    for key, value in row.items():
+        if key is None or normalize_header(key) in STANDARD_CSV_HEADERS:
+            continue
+        custom_key = _normalize_custom_variable_key(key)
+        if not custom_key:
+            continue
+        custom_variables[custom_key] = (value or '').strip()
+    return custom_variables
+
+
+def _mapped_rows(file_contents, fields):
+    reader = read_csv(file_contents)
+    headers = next(reader)
+    for values in reader:
+        if not values:
+            continue
+        normalized = {}
+        custom_variables = {}
+        for index, (header, field) in enumerate(zip(headers, fields)):
+            value = values[index].strip() if index < len(values) else ''
+            if field is not None:
+                normalized[normalize_header(field)] = value
+            else:
+                key = _normalize_custom_variable_key(header)
+                if key:
+                    custom_variables[key] = value
+        yield normalized, custom_variables
+
+
+@shared_task
+def import_leads_from_csv(file_contents, organization_id, job_id=None, column_mapping=None):
+    org = Organization.objects.get(id=organization_id)
+    job = None
+    if job_id:
+        try:
+            job = LeadImportJob.objects.get(id=job_id, organization=org)
+        except LeadImportJob.DoesNotExist:
+            logger.warning("Lead import job %s was not found for organization %s", job_id, organization_id)
+
+    if column_mapping is None:
+        reader = read_csv(file_contents, as_dict=True)
+        email_headers = {normalize_header(alias) for alias in STANDARD_FIELD_ALIASES['email']}
+        has_email_header = any(normalize_header(header) in email_headers for header in (reader.fieldnames or []))
+        rows = ((_normalize_row(row), _extract_custom_variables(row)) for row in reader)
+    else:
+        has_email_header = 'email' in column_mapping
+        rows = _mapped_rows(file_contents, column_mapping)
+
+    leads_created = 0
+    leads_updated = 0
+    failed_count = 0
+    error_log = []
+    total_rows = 0
+    seen_emails = set()
+
+    for row_number, (normalized_row, custom_variables) in enumerate(rows, start=2):
+        total_rows += 1
+
+        if not has_email_header:
+            failed_count += 1
+            error_log.append({
+                'row': row_number,
+                'email': '',
+                'error': 'Missing required column: email',
+                'data': normalized_row,
+            })
+            continue
+        email = _get_field(normalized_row, *STANDARD_FIELD_ALIASES['email'])
+        if not email:
+            failed_count += 1
+            error_log.append({
+                'row': row_number,
+                'email': '',
+                'error': 'Missing email address',
+                'data': normalized_row,
+            })
+            continue
+
+        try:
+            validate_email(email)
+        except ValidationError:
+            failed_count += 1
+            error_log.append({
+                'row': row_number,
+                'email': email,
+                'error': 'Invalid email format',
+                'data': normalized_row,
+            })
+            continue
+
+        # Reject duplicate email addresses within this CSV file.
+        email_key = email.strip().lower()
+        if email_key in seen_emails:
+            failed_count += 1
+            error_log.append({
+                'row': row_number,
+                'email': email,
+                'error': 'Duplicate email address',
+                'data': normalized_row,
+            })
+            continue
+
+        seen_emails.add(email_key)
+
+        first_name = _get_field(normalized_row, *STANDARD_FIELD_ALIASES['first_name'])
+        last_name = _get_field(normalized_row, *STANDARD_FIELD_ALIASES['last_name'])
+        company = _get_field(normalized_row, *STANDARD_FIELD_ALIASES['company'])
+        linkedin_url = _get_field(normalized_row, *STANDARD_FIELD_ALIASES['linkedin_url'])
+        phone = _get_field(normalized_row, *STANDARD_FIELD_ALIASES['phone'])
+
+        # Normalize phone to E.164 format (add +91 for 10-digit Indian numbers).
+        # A value with no digits at all (e.g. a "N/A" placeholder) stays empty
+        # so it is stored as None instead of a literal '+'.
+        if phone:
+            if phone.startswith('+'):
+                # Strip separators from an international number, keeping the
+                # leading '+' only when digits remain.
+                digits = re.sub(r'[^0-9]', '', phone)
+                phone = '+' + digits if digits else ''
+            else:
+                phone = re.sub(r'[^0-9]', '', phone)  # strip non-digits
+                if len(phone) == 10:
+                    phone = '+91' + phone
+                elif len(phone) == 12 and phone.startswith('91'):
+                    phone = '+' + phone
+                elif phone:
+                    phone = '+' + phone  # best-effort prefix
+
+        try:
+            # Create or update the Lead for this organization. Matching is case-insensitive
+            # so "John@Acme.com" and "john@acme.com" stay one lead and get one email.
+            fields = {
+                'first_name': first_name,
+                'last_name': last_name,
+                'company': company,
+                'linkedin_url': linkedin_url or None,
+                'phone': phone or None,
+                'custom_variables': custom_variables,
+            }
+            lead = Lead.objects.filter(organization=org, email__iexact=email).first()
+            created = lead is None
+            if created:
+                Lead.objects.create(organization=org, email=email, **fields)
+            else:
+                for name, value in fields.items():
+                    setattr(lead, name, value)
+                lead.save()
+        except Exception as exc:
+            failed_count += 1
+            error_log.append({
+                'row': row_number,
+                'email': email,
+                'error': str(exc),
+                'data': normalized_row,
+            })
+            logger.exception("Failed to import lead row %s for organization %s", row_number, org.id)
+            continue
+
+        if created:
+            leads_created += 1
+        else:
+            leads_updated += 1
+
+    if job:
+        job.total_rows = total_rows
+        job.imported_count = leads_created + leads_updated
+        job.failed_count = failed_count
+        job.error_log = error_log
+        job.save()
+
+    summary = f"Processed {leads_created} new, {leads_updated} updated, {failed_count} failed for organization {org.name}"
+    logger.info(summary)
+    return summary
+
+
+# ==============================================================================
+# AI-Driven Browser Agent for Automated Lead Generation (Issue #53)
+# ==============================================================================
+
+MAX_HTML_CHUNK_CHARS = 24000
+CAPTCHA_MARKERS = (
+    'captcha',
+    'verify you are human',
+    'are you a robot',
+    'g-recaptcha',
+    'h-captcha',
+    'cf-turnstile',
+)
+
+
+def _is_allowed_by_robots(url, user_agent='LeadOrbitBot'):
+    """Check robots.txt for the target URL; fail open on network errors."""
+    import urllib.parse
+    import urllib.robotparser
+
+    try:
+        parsed = urllib.parse.urlparse(url)
+        robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
+        rp = urllib.robotparser.RobotFileParser()
+        rp.set_url(robots_url)
+        rp.read()
+        return rp.can_fetch(user_agent, url)
+    except Exception:
+        return True
+
+
+def _build_source_urls(query, sources):
+    """Build directory search URLs for the requested sources."""
+    import urllib.parse
+
+    encoded = urllib.parse.quote_plus(query)
+    selected = sources or ['yellowpages', 'web_search']
+    urls = []
+    for source in selected:
+        if source == 'google_maps':
+            urls.append(('google_maps', f"https://www.google.com/maps/search/{encoded}"))
+        elif source == 'yellowpages':
+            urls.append(('yellowpages', f"https://www.yellowpages.com/search?search_terms={encoded}"))
+        elif source == 'web_search':
+            urls.append(('web_search', f"https://html.duckduckgo.com/html/?q={encoded}"))
+    return urls
+
+
+class ScrapeConfigurationError(RuntimeError):
+    """Configuration errors safe to display to the workspace."""
+
+
+def require_scrape_gemini_key(organization=None):
+    if not getattr(organization, 'enable_ai_personalization', True):
+        raise ScrapeConfigurationError('AI personalization is disabled for this workspace.')
+    key = _get_gemini_api_key(organization)
+    if not key:
+        raise ScrapeConfigurationError(
+            'Configure a Gemini API key in Workspace Settings or set GEMINI_API_KEY on the server.'
+        )
+    return key
+
+
+def _extract_leads_with_gemini(html_content, query, organization=None):
+    """Extract structured contacts using the requesting workspace's credentials."""
+    import json
+
+    api_key = require_scrape_gemini_key(organization)
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(html_content, 'html.parser')
+    for tag in soup(['script', 'style', 'noscript', 'svg']):
+        tag.decompose()
+    cleaned_text = soup.get_text(separator=' ', strip=True)[:MAX_HTML_CHUNK_CHARS]
+    if not cleaned_text:
+        return []
+
+    import google.generativeai as genai
+
+    prompt = (
+        f"Extract business/contact leads matching the query '{query}' from the following "
+        "directory page text. Return ONLY a JSON array of objects, each with keys: "
+        "first_name, last_name, email, company, phone, linkedin_url. "
+        "Skip entries without a valid email address. Use empty string for missing fields.\n\n"
+        f"{cleaned_text}"
+    )
+    try:
+        genai.configure(api_key=api_key)
+        model = genai.GenerativeModel(settings.GEMINI_MODEL)
+        response = model.generate_content(
+            prompt,
+            generation_config={'response_mime_type': 'application/json'},
+        )
+        raw_text = getattr(response, 'text', '') or '[]'
+    except Exception:
+        # Provider errors can contain credentials and are persisted in job history.
+        raise RuntimeError('Gemini lead extraction failed. Check the workspace AI configuration.') from None
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, list):
+        return []
+    return [item for item in parsed if isinstance(item, dict)]
+
+
+def _fetch_page_html(url):
+    """Fetch rendered HTML using headless Playwright with polite timeout."""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            context = browser.new_context(
+                user_agent=(
+                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                    'AppleWebKit/537.36 (KHTML, like Gecko) '
+                    'Chrome/124.0.0.0 Safari/537.36'
+                )
+            )
+            page = context.new_page()
+            page.goto(url, wait_until='domcontentloaded', timeout=25000)
+            page.wait_for_timeout(1500)
+            return page.content()
+        finally:
+            browser.close()
+
+
+@shared_task(bind=True)
+def scrape_leads_task(self, job_id):
+    """
+    Background Celery task that navigates directory sites via Playwright,
+    extracts structured leads with Gemini, deduplicates per organization,
+    and bulk-inserts new Lead records.
+    """
+    import logging
+    import random
+    import time
+    from django.core.exceptions import ValidationError
+    from django.core.validators import validate_email
+    from django.utils import timezone
+    from .models import BlockedDomain, Lead, LeadScrapeJob, capitalize_name, normalize_domain
+
+    task_logger = logging.getLogger(__name__)
+    job = LeadScrapeJob.objects.select_related('organization').get(id=job_id)
+    job.status = 'RUNNING'
+    job.started_at = timezone.now()
+    job.progress_message = 'Starting browser agent...'
+    job.save(update_fields=['status', 'started_at', 'progress_message'])
+
+    try:
+        # Credentials may have been removed while this job waited in the queue.
+        require_scrape_gemini_key(job.organization)
+        target_urls = _build_source_urls(job.query, job.sources)
+        existing_emails = set(
+            Lead.objects.filter(organization=job.organization)
+            .values_list('email', flat=True)
+        )
+        existing_emails = {e.lower() for e in existing_emails if e}
+        blocked_domains = {
+            normalize_domain(domain)
+            for domain in BlockedDomain.objects.filter(organization=job.organization)
+            .values_list('domain', flat=True)
+        }
+
+        new_leads = []
+        seen_in_job = set()
+
+        for idx, (source_name, url) in enumerate(target_urls, start=1):
+            if len(new_leads) >= job.limit:
+                break
+
+            job.progress_message = (
+                f"Scraping {source_name} (source {idx}/{len(target_urls)})... "
+                f"{len(new_leads)} leads found so far"
+            )
+            job.leads_found = len(new_leads)
+            job.save(update_fields=['progress_message', 'leads_found'])
+
+            if not _is_allowed_by_robots(url):
+                task_logger.info(f"Skipping {url} due to robots.txt")
+                continue
+
+            try:
+                html = _fetch_page_html(url)
+            except Exception as nav_err:
+                task_logger.warning(f"Navigation failed for {url}: {nav_err}")
+                continue
+
+            lower_html = html.lower()
+            if any(marker in lower_html for marker in CAPTCHA_MARKERS):
+                task_logger.warning(f"CAPTCHA/anti-bot challenge detected on {source_name}; skipping.")
+                continue
+
+            extracted = _extract_leads_with_gemini(html, job.query, organization=job.organization)
+            for item in extracted:
+                if len(new_leads) >= job.limit:
+                    break
+                email = str(item.get('email') or '').strip().lower()[:254]
+                if not email:
+                    continue
+                try:
+                    validate_email(email)
+                except ValidationError:
+                    continue
+                if email in existing_emails or email in seen_in_job:
+                    continue
+
+                if blocked_domains:
+                    domain_parts = normalize_domain(email.rsplit('@', 1)[1]).split('.')
+                    candidates = ['.'.join(domain_parts[i:]) for i in range(len(domain_parts) - 1)] if len(domain_parts) >= 2 else []
+                    if any(c in blocked_domains for c in candidates):
+                        continue
+
+                raw_linkedin = str(item.get('linkedin_url') or '').strip()
+                if raw_linkedin.lower().startswith(('http://', 'https://')):
+                    linkedin_url = raw_linkedin[:255]
+                else:
+                    linkedin_url = None
+
+                seen_in_job.add(email)
+                new_leads.append(
+                    Lead(
+                        organization=job.organization,
+                        first_name=capitalize_name(str(item.get('first_name') or '').strip())[:100],
+                        last_name=capitalize_name(str(item.get('last_name') or '').strip())[:100],
+                        email=email,
+                        company=str(item.get('company') or '').strip()[:255],
+                        phone=str(item.get('phone') or '').strip()[:50],
+                        linkedin_url=linkedin_url,
+                    )
+                )
+
+            if idx < len(target_urls) and len(new_leads) < job.limit:
+                time.sleep(random.uniform(2.0, 5.0))
+
+        if new_leads:
+            Lead.objects.bulk_create(new_leads, ignore_conflicts=True)
+
+        job.status = 'COMPLETED'
+        job.leads_found = len(new_leads)
+        job.progress_message = f"Completed: {len(new_leads)} new leads added."
+        job.completed_at = timezone.now()
+        job.save(update_fields=['status', 'leads_found', 'progress_message', 'completed_at'])
+        return len(new_leads)
+
+    except Exception as exc:
+        task_logger.exception(f"LeadScrapeJob {job_id} failed: {exc}")
+        job.status = 'FAILED'
+        job.error_message = str(exc)
+        job.progress_message = 'Scraping failed.'
+        job.completed_at = timezone.now()
+        job.save(update_fields=['status', 'error_message', 'progress_message', 'completed_at'])
+        raise

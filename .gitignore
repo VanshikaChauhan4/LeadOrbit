@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Environment files hold secrets. Only the documented examples are committed.
+.env
+.env.*
+!.env.example
+!.env.docker.example
+
+# Local databases and runtime state
+*.db
+*.sqlite3
+celerybeat-schedule*
+backend/staticfiles/
+
+# Logs
+*.log
+
+# Virtual environments
+.venv/
+venv/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
